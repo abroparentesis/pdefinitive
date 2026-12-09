@@ -1,0 +1,19 @@
+# Dependencias y builds (reconstruibles)
+node_modules/
+dist/
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# PDF reales del mantenedor: fuera de git (AGENTS.md)
+corpus/
+
+# Salidas del arnés, logs y medidas
+.arnes/
+test-results/
+playwright-report/
+/log
+*.log
+
+# Sistema
+.DS_Store
+Thumbs.db

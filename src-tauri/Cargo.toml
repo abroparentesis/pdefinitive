@@ -1,0 +1,41 @@
+[package]
+name = "pdefinitive"
+version = "0.0.0"
+description = "Lector de PDF libre para Windows, Mac, Linux y web"
+license = "MIT"
+edition = "2021"
+# La misma que fija rust-toolchain.toml, la única con que se compila y se prueba. Las dependencias
+# piden menos: tauri-plugin-dialog 2.9 y tauri-plugin-fs 2.8, 1.94; Tauri 2.13, 1.92.
+rust-version = "1.98"
+
+[lib]
+name = "pdefinitive_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+# Instancia única en Windows y Linux (spec 001, F-01). Apache-2.0 OR MIT.
+tauri-plugin-single-instance = "2"
+# Abrir http, https y mailto en el navegador del sistema (spec 001, F-03), solo desde la orden
+# `open_external`: sin paquete npm ni permiso de la interfaz. Apache-2.0 OR MIT.
+tauri-plugin-opener = "2"
+# Ya están en el árbol de Tauri: no añaden ningún crate nuevo.
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dunce = "1"
+# SHA-256 del guardado comprobado (spec 001, D-04). MIT OR Apache-2.0; ya estaba en el árbol de Tauri.
+sha2 = "0.11"
+
+# Activar el pellizco de WebView2 sin su zum por teclado (spec 001, CA4; lib.rs, `enable_pinch`). MIT,
+# y MIT OR Apache-2.0; ya estaban en el árbol de Tauri (wry), en las mismas versiones.
+[target.'cfg(windows)'.dependencies]
+webview2-com = "0.39"
+windows-core = "0.62"
+
+[profile.release]
+strip = true

@@ -1,0 +1,6 @@
+# Antigüedad mínima de cualquier versión instalada, en minutos (1 día).
+# Explícita para que sea estricta: con el valor por defecto de pnpm (1440, no estricto), una versión
+# más joven se añade en silencio a minimumReleaseAgeExclude; así, la instalación falla.
+# Sin exclusiones. Se aplica igual en local y en la CI (el fichero está en el repositorio).
+minimumReleaseAge: 1440
+minimumReleaseAgeStrict: true

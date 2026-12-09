@@ -1,0 +1,13 @@
+dist/
+node_modules/
+src-tauri/target/
+src-tauri/gen/
+src-tauri/icons/
+.arnes/
+corpus/
+fixtures/
+test-results/
+playwright-report/
+pnpm-lock.yaml
+# La documentación la escribe el mantenedor: el formateador no la toca.
+*.md

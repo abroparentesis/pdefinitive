@@ -1,0 +1,7 @@
+* text=auto eol=lf
+# Binarios: nunca se tocan los fines de línea (un PDF convertido queda corrupto).
+*.pdf binary
+*.png binary
+*.ico binary
+*.icns binary
+*.wasm binary

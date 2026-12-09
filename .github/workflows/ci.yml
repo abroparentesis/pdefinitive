@@ -1,0 +1,123 @@
+# CA6 (spec 000): Tauri en Windows, macOS y Ubuntu; suite rápida y Playwright sobre el build web
+# en Ubuntu, en la imagen oficial de Playwright; artefactos con su SHA-256 (RNF-06). Los tests del
+# corpus se saltan: corpus/ no está en git.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # La versión de @playwright/test que fija package.json, para correr en su imagen oficial.
+  playwright-version:
+    name: Versión de Playwright
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: package.json
+          sparse-checkout-cone-mode: false
+      - id: version
+        run: echo "version=$(jq -r '.devDependencies["@playwright/test"]' package.json)" >> "$GITHUB_OUTPUT"
+
+  web:
+    name: Suite rápida y Playwright (Ubuntu)
+    needs: playwright-version
+    runs-on: ubuntu-24.04
+    # Imagen oficial de Playwright de esa versión: trae los navegadores y sus dependencias de sistema,
+    # y no hay que instalarlos en cada ejecución. Con el usuario del runner (1001), como pide su
+    # documentación (Firefox no arranca como root con otro HOME), y con --init: un PID 1 que recoge
+    # los procesos huérfanos. Sin él, los que mata with-timeout se quedan zombis y su test falla.
+    container:
+      image: mcr.microsoft.com/playwright:v${{ needs.playwright-version.outputs.version }}-noble
+      options: --user 1001 --init
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:rapido
+      - run: pnpm build
+      - run: pnpm exec playwright test
+        env:
+          CI: 'true'
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: playwright-report
+          path: playwright-report
+          retention-days: 14
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pdefinitive-web
+          path: dist
+
+  licenses:
+    name: Licencias (ADR-005)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: node tools/licenses.mjs
+
+  tauri:
+    name: Tauri (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            binary: pdefinitive.exe
+          - os: macos-latest
+            binary: pdefinitive
+          - os: ubuntu-24.04
+            binary: pdefinitive
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Dependencias de sistema (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      # rust-toolchain.toml fija la versión; rustup la instala al primer uso.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+      - run: pnpm tauri build --no-bundle
+      - name: SHA-256
+        shell: bash
+        working-directory: src-tauri/target/release
+        run: |
+          if command -v sha256sum > /dev/null; then sha256sum "${{ matrix.binary }}" > "${{ matrix.binary }}.sha256"
+          else shasum -a 256 "${{ matrix.binary }}" > "${{ matrix.binary }}.sha256"; fi
+          cat "${{ matrix.binary }}.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pdefinitive-${{ runner.os }}
+          path: |
+            src-tauri/target/release/${{ matrix.binary }}
+            src-tauri/target/release/${{ matrix.binary }}.sha256

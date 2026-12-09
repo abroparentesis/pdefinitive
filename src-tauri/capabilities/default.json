@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Permisos mínimos: núcleo de Tauri (eventos para soltar y abrir desde otra instancia). Los diálogos de abrir y guardar son órdenes propias de Rust, que registran la ruta elegida (D-01): la interfaz no tiene permiso para el plugin de diálogos.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

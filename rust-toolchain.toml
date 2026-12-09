@@ -1,0 +1,4 @@
+# Versión exacta de Rust (RNF-06: versiones fijadas). rustup la lee desde cualquier carpeta del
+# repositorio, también en CI. `rust-version` de Cargo.toml declara solo el mínimo.
+[toolchain]
+channel = "1.98.0"

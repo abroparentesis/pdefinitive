@@ -1,0 +1,1067 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import {
+    EngineError,
+    type DocumentId,
+    type Engine,
+    type LinkTarget,
+    type OutlineItem,
+    type Rotation,
+    type Size,
+  } from '../engine/engine';
+  import {
+    DEFAULT_SETTINGS,
+    documentIdentity,
+    restoreFor,
+    sameDocumentElsewhere,
+    type Settings,
+    type ThemeSetting,
+    type Zoom,
+  } from '../platform/appdata';
+  import { externalUrl } from '../platform/external';
+  import { ReadError, type OpenedFile, type Platform, type RecentFile } from '../platform/platform';
+  import EmptyScreen from './EmptyScreen.svelte';
+  import GoToDialog from './GoToDialog.svelte';
+  import { i18n, t, type Values } from './i18n/i18n.svelte';
+  import LinkDialog from './LinkDialog.svelte';
+  import { MARK_FIRST_PAGE, MARK_OPEN, MEASURE_FIRST_PAGE } from './marks';
+  import Menu from './Menu.svelte';
+  import SidePanel, { type PanelView } from './panel/SidePanel.svelte';
+  import PasswordDialog from './PasswordDialog.svelte';
+  import { createDebouncedSaver } from './position';
+  import SearchBox from './search/SearchBox.svelte';
+  import { stepMatch } from './search/search';
+  import { TabSearch } from './search/state.svelte';
+  import { isMac, keyLabel, matchShortcut } from './shortcuts';
+  import {
+    EMPTY_TABS,
+    activateTab,
+    activeTab,
+    closeTab,
+    cycleTab,
+    findTab,
+    openTab,
+    type Tabs,
+  } from './tabs';
+  import { applyTheme } from './theme/apply';
+  import { nextRotation } from './viewer/rotation';
+  import Viewer from './viewer/Viewer.svelte';
+  import { DEFAULT_ZOOM } from './viewer/zoom';
+  import ZoomControl from './ZoomControl.svelte';
+
+  let {
+    platform,
+    engine,
+    harness = false,
+  }: { platform: Platform; engine: Engine; harness?: boolean } = $props();
+
+  type Place = { page: number; offset: number };
+
+  /** Una pestaña: un documento abierto en el motor y dónde se dejó (F-06, F-07). */
+  interface Tab {
+    uid: number;
+    key: string;
+    name: string;
+    docId: DocumentId;
+    sizes: Size[];
+    identity: string;
+    /** Posición en vivo: se lee al cambiar de pestaña y al guardar. No redibuja. */
+    place: Place | null;
+    /** Zum y giro de la pestaña (F-02, F-06): estado reactivo, la vista los sigue. */
+    view: { zoom: Zoom; rotation: Rotation };
+    /** Su búsqueda (F-04, F-06). */
+    search: TabSearch;
+    /** Para reabrirlo si cae el motor (F-06): releerlo con su adaptador y, si la tenía, su contraseña. */
+    file: OpenedFile;
+    password?: string;
+    /** `reopening`: el motor cayó y se está reabriendo; `failed`: estaba en curso al caer (no se reabre). */
+    status: 'open' | 'reopening' | 'failed';
+  }
+
+  interface Notice {
+    key: string;
+    values?: Values;
+  }
+
+  const mac = isMac();
+  const ERROR_KEYS: Record<string, string> = {
+    format: 'error.format',
+    security: 'error.security',
+    engine_crashed: 'error.engine_crashed',
+  };
+  const READ_KEYS: Record<ReadError['code'], string> = {
+    not_allowed: 'error.not_allowed',
+    not_found: 'error.not_found',
+    other: 'error.read',
+  };
+
+  let tabs = $state.raw<Tabs<Tab>>(EMPTY_TABS);
+  const active = $derived(activeTab(tabs));
+  let recents = $state.raw<RecentFile[]>([]);
+  let notice = $state.raw<Notice | null>(null);
+  let opening = $state.raw<string[]>([]);
+  let hovering = $state(false);
+  /** PDF que esperan su contraseña, de uno en uno (se pueden soltar varios a la vez). */
+  let passwordQueue = $state.raw<OpenedFile[]>([]);
+  const passwordFor = $derived(passwordQueue[0] ?? null);
+  let viewer = $state<ReturnType<typeof Viewer>>();
+  /** La siguiente vista que se monte toma el foco (al abrir y al cambiar de pestaña con el teclado). */
+  let focusViewer = false;
+  let nextUid = 1;
+  /** Panel lateral (F-03): de la app, plegado al arrancar; su vista se conserva al cambiar de documento. */
+  let panelOpen = $state(false);
+  let panelView = $state<PanelView>('thumbnails');
+  /** Página actual de la vista (desde 0): la miniatura marcada y el valor de partida de Ir a página. */
+  let currentPage = $state(0);
+  let goToOpen = $state(false);
+  /** Enlace externo que espera confirmación (F-03). */
+  let pendingLink = $state<string | null>(null);
+  let firstPainted = true;
+  /** Claves que se están abriendo, para no abrir dos veces el mismo fichero a la vez. No se pinta. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- no es estado de la interfaz
+  const inFlight = new Set<string>();
+
+  const openKey = $derived(keyLabel('open', platform.kind, i18n.locale, { mac }));
+  const closeKey = $derived(keyLabel('closeTab', platform.kind, i18n.locale, { mac }));
+  const viewKeys = $derived({
+    goToPage: keyLabel('goToPage', platform.kind, i18n.locale, { mac }),
+    togglePanel: keyLabel('togglePanel', platform.kind, i18n.locale, { mac }),
+    rotateRight: keyLabel('rotateRight', platform.kind, i18n.locale, { mac }),
+    rotateLeft: keyLabel('rotateLeft', platform.kind, i18n.locale, { mac }),
+  });
+
+  // Tema: el del sistema hasta que lleguen los ajustes guardados (F-08 los cambia desde el menú).
+  let stopTheme = applyTheme('system');
+  let settings = $state<Settings>({ ...DEFAULT_SETTINGS });
+  let searchBox = $state<ReturnType<typeof SearchBox>>();
+  const searchKeys = $derived({
+    find: keyLabel('find', platform.kind, i18n.locale, { mac }),
+    next: keyLabel('findNext', platform.kind, i18n.locale, { mac }),
+    previous: keyLabel('findPrevious', platform.kind, i18n.locale, { mac }),
+  });
+  const nightKeys = $derived({
+    theme: keyLabel('toggleTheme', platform.kind, i18n.locale, { mac }),
+    invert: keyLabel('invertPages', platform.kind, i18n.locale, { mac }),
+  });
+
+  $effect(() => {
+    document.documentElement.lang = i18n.locale;
+  });
+
+  // --- Posición y recientes (F-07) ---
+
+  let lastSave: Promise<void> = Promise.resolve();
+
+  function persist(tab: Tab): void {
+    const place = tab.place ?? { page: 0, offset: 0 };
+    lastSave = platform
+      .updateRecent(tab.key, {
+        identity: tab.identity,
+        pageCount: tab.sizes.length,
+        // Una copia sin el proxy del estado: IndexedDB no puede guardar un Proxy.
+        position: { page: place.page, offset: place.offset, zoom: $state.snapshot(tab.view.zoom) },
+      })
+      .catch(() => {});
+  }
+
+  const saver = createDebouncedSaver<Tab>(persist);
+
+  /** Lee de la vista la posición de la pestaña activa y deja pendiente guardarla. */
+  function captureActive(): void {
+    const tab = active;
+    if (!tab || !viewer) return;
+    tab.place = viewer.currentPosition();
+    saver.schedule(tab);
+  }
+
+  /** Guarda ya (cambiar o cerrar pestaña, ocultar la página, cerrar la app). */
+  async function flushPosition(): Promise<void> {
+    captureActive();
+    saver.flush();
+    await lastSave;
+  }
+
+  async function refreshRecents(): Promise<void> {
+    try {
+      recents = await platform.recentFiles();
+    } catch {
+      recents = [];
+    }
+  }
+
+  /** Un fichero que no llegó a abrirse no se queda en recientes (los que se abrieron alguna vez, sí). */
+  async function forgetIfNeverOpened(key: string): Promise<void> {
+    try {
+      const entry = (await platform.recentFiles()).find((e) => e.key === key);
+      if (entry && entry.identity === null) await platform.forgetRecent(key);
+    } catch {
+      // Sin recientes no hay nada que olvidar.
+    }
+  }
+
+  // --- Abrir (F-01) ---
+
+  function startTimer() {
+    performance.clearMarks(MARK_OPEN);
+    performance.clearMarks(MARK_FIRST_PAGE);
+    performance.clearMeasures(MEASURE_FIRST_PAGE);
+    performance.mark(MARK_OPEN);
+    firstPainted = false;
+  }
+
+  async function failed(file: OpenedFile, error: unknown): Promise<void> {
+    await forgetIfNeverOpened(file.key);
+    const code = error instanceof EngineError ? error.code : 'unknown';
+    notice = { key: ERROR_KEYS[code] ?? 'error.unknown', values: { name: file.name } };
+    void refreshRecents();
+  }
+
+  /** El documento ya está en el motor: pestaña nueva, en su posición guardada. */
+  async function finishOpen(file: OpenedFile, docId: DocumentId, password?: string): Promise<void> {
+    const [sizes, fileId] = await Promise.all([engine.pageSizes(docId), engine.fileId(docId)]);
+    const identity = documentIdentity(fileId, file);
+    const list = await platform.recentFiles().catch(() => []);
+    // Mismo /ID en otra ruta: movido si esa ruta ya no existe, copia si sigue (F-07). Si no se puede
+    // saber, se da por copia y no se pierde nada.
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local y de un solo uso, no es estado
+    const stillThere = new Set<string>();
+    for (const entry of sameDocumentElsewhere(list, file.key, identity)) {
+      if (await platform.recentExists(entry).catch(() => true)) stillThere.add(entry.key);
+    }
+    const { position, forget } = restoreFor(list, file.key, identity, stillThere);
+    for (const key of forget) await platform.forgetRecent(key).catch(() => {});
+    captureActive();
+    saver.flush();
+    const view = $state({ zoom: position?.zoom ?? DEFAULT_ZOOM, rotation: 0 as Rotation });
+    const tab: Tab = {
+      uid: nextUid++,
+      key: file.key,
+      name: file.name,
+      docId,
+      sizes,
+      identity,
+      place: position && { page: position.page, offset: position.offset },
+      view,
+      search: new TabSearch(),
+      file,
+      password,
+      status: 'open',
+    };
+    focusViewer = true;
+    tabs = openTab(tabs, tab).tabs;
+    persist(tab);
+    void lastSave.then(refreshRecents);
+  }
+
+  async function openFile(file: OpenedFile): Promise<void> {
+    const existing = findTab(tabs, file.key);
+    if (existing) return activate(existing.uid, true);
+    if (inFlight.has(file.key)) return;
+    inFlight.add(file.key);
+    opening = [...opening, file.name];
+    notice = null;
+    startTimer();
+    let docId: DocumentId | null = null;
+    let askPassword = false;
+    try {
+      docId = (await engine.open(file.data)).id;
+      await finishOpen(file, docId);
+    } catch (error) {
+      if (docId !== null) engine.close(docId).catch(() => {});
+      if (error instanceof EngineError && error.code === 'password') askPassword = true;
+      else await failed(file, error);
+    } finally {
+      const i = opening.indexOf(file.name);
+      opening = opening.filter((_, k) => k !== i);
+      if (askPassword) passwordQueue = [...passwordQueue, file];
+      else inFlight.delete(file.key);
+    }
+  }
+
+  /** Prueba una contraseña (F-01). Los bytes del primer intento ya pasaron al motor: se releen. */
+  async function tryPassword(password: string): Promise<boolean> {
+    const file = passwordFor;
+    if (!file) return true;
+    let docId: DocumentId;
+    try {
+      const fresh = await platform.reopen(file);
+      startTimer();
+      docId = (await engine.open(fresh.data, password)).id;
+    } catch (error) {
+      if (error instanceof EngineError && error.code === 'password') return false;
+      endPassword();
+      if (error instanceof EngineError) await failed(file, error);
+      else {
+        // No se pudo releer el fichero (se borró o se movió mientras se pedía la contraseña).
+        await forgetIfNeverOpened(file.key);
+        readFailed(error, file.name);
+      }
+      return true;
+    }
+    endPassword();
+    try {
+      await finishOpen(file, docId, password);
+    } catch (error) {
+      engine.close(docId).catch(() => {});
+      await failed(file, error);
+    }
+    return true;
+  }
+
+  function endPassword(): void {
+    if (passwordFor) inFlight.delete(passwordFor.key);
+    passwordQueue = passwordQueue.slice(1);
+  }
+
+  async function cancelPassword(): Promise<void> {
+    const file = passwordFor;
+    endPassword();
+    if (file) await forgetIfNeverOpened(file.key);
+    void refreshRecents();
+  }
+
+  function readFailed(error: unknown, name: string | null): void {
+    const e = ReadError.from(error);
+    notice = name ? { key: READ_KEYS[e.code], values: { name } } : { key: 'error.read_unnamed' };
+  }
+
+  /** Diálogo de abrir. Se llama sin `await` previo: la web necesita el gesto del usuario. */
+  function openDialog(): void {
+    platform.open().then(
+      (file) => file && openFile(file),
+      (error: unknown) => readFailed(error, null),
+    );
+  }
+
+  function openRecent(entry: RecentFile): void {
+    platform.openRecent(entry).then(
+      (file) => file && openFile(file),
+      async (error: unknown) => {
+        if (ReadError.from(error).code === 'not_found')
+          await platform.forgetRecent(entry.key).catch(() => {});
+        readFailed(error, entry.name);
+        void refreshRecents();
+      },
+    );
+  }
+
+  // --- Pestañas (F-06) ---
+
+  function activate(uid: number, focus: boolean): void {
+    if (tabs.active === uid) return;
+    captureActive();
+    saver.flush();
+    focusViewer = focus;
+    tabs = activateTab(tabs, uid);
+  }
+
+  function cycle(step: 1 | -1): void {
+    if (tabs.list.length < 2) return;
+    captureActive();
+    saver.flush();
+    focusViewer = true;
+    tabs = cycleTab(tabs, step);
+  }
+
+  function close(uid: number): void {
+    const tab = tabs.list.find((t) => t.uid === uid);
+    if (!tab) return;
+    if (uid === tabs.active) {
+      captureActive();
+      focusViewer = true;
+    }
+    saver.flush();
+    tabs = closeTab(tabs, uid);
+    tab.search.stop();
+    if (tab.status === 'open') engine.close(tab.docId).catch(() => {});
+    void lastSave.then(refreshRecents);
+  }
+
+  function onPosition(tab: Tab, place: Place): void {
+    tab.place = place;
+    saver.schedule(tab);
+  }
+
+  function onPainted(index: number) {
+    if (firstPainted || index !== 0) return;
+    firstPainted = true;
+    performance.mark(MARK_FIRST_PAGE);
+    performance.measure(MEASURE_FIRST_PAGE, MARK_OPEN, MARK_FIRST_PAGE);
+  }
+
+  function takeFocusFlag(): boolean {
+    const focus = focusViewer;
+    focusViewer = false;
+    return focus;
+  }
+
+  // --- Ver y navegar (F-02, F-03) ---
+
+  /** Zum de la pestaña: se guarda con la posición (F-07). */
+  function setZoom(tab: Tab, zoom: Zoom): void {
+    tab.view.zoom = zoom;
+    saver.schedule(tab);
+  }
+
+  function rotate(step: 1 | -1): void {
+    if (active) active.view.rotation = nextRotation(active.view.rotation, step);
+  }
+
+  function togglePanel(): void {
+    if (active) panelOpen = !panelOpen;
+  }
+
+  function openGoTo(): void {
+    if (active) goToOpen = true;
+  }
+
+  /** Cierra un diálogo de la vista y devuelve el foco al área de lectura. */
+  async function backToViewer(): Promise<void> {
+    await tick();
+    viewer?.focus();
+  }
+
+  function goToPage(index: number): void {
+    goToOpen = false;
+    viewer?.goToPage(index);
+    void backToViewer();
+  }
+
+  function onBookmark(item: OutlineItem): void {
+    const tab = active;
+    if (!tab || !item.dest) return; // un marcador sin destino no hace nada
+    engine.locate(tab.docId, item.dest).then(
+      (place) => {
+        if (active === tab) viewer?.goToPlace(place);
+      },
+      () => {},
+    );
+  }
+
+  /** Un enlace externo de una página: solo `http`, `https` y `mailto`, y solo tras confirmarlo. */
+  function onLink(target: LinkTarget): void {
+    if (target.kind !== 'uri') return; // lanzar un programa, JavaScript…: nunca (spec, F-03)
+    pendingLink = externalUrl(target.uri);
+  }
+
+  function openLink(): void {
+    const url = pendingLink;
+    pendingLink = null;
+    // En el mismo gesto del usuario: el navegador no bloquea la pestaña nueva.
+    if (url) platform.openExternal(url).catch(() => {});
+    void backToViewer();
+  }
+
+  function cancelLink(): void {
+    pendingLink = null;
+    void backToViewer();
+  }
+
+  // --- Buscar (F-04) ---
+
+  /** Página desde la que busca una pestaña: la actual si es la activa; si no, donde se dejó. */
+  const pageOf = (tab: Tab) => (tab === active ? currentPage : (tab.place?.page ?? 0));
+
+  function search(query: string): void {
+    const tab = active;
+    if (!tab || tab.status !== 'open') return;
+    void tab.search.start(engine, tab.docId, query, tab.sizes.length, pageOf(tab), (match) => {
+      if (active === tab) viewer?.showMatch(match);
+    });
+  }
+
+  /** Siguiente (`1`) o anterior (`-1`), con vuelta al principio (Enter, F3 y sus Shift). */
+  function stepSearch(direction: 1 | -1): void {
+    const s = active?.search;
+    if (!s || s.matches.length === 0) return;
+    s.current = stepMatch(s.current, s.matches.length, direction);
+    viewer?.showMatch(s.matches[s.current]);
+  }
+
+  /** Esc: se cierra la búsqueda, se quitan los resaltados y el foco vuelve a la lectura. */
+  function closeSearch(): void {
+    active?.search.reset();
+    void backToViewer();
+  }
+
+  // --- Modo noche (F-08) ---
+
+  function saveSettings(next: Settings): void {
+    settings = next;
+    stopTheme();
+    stopTheme = applyTheme(next.theme);
+    platform.saveSettings($state.snapshot(next)).catch(() => {});
+  }
+
+  function setTheme(theme: ThemeSetting): void {
+    saveSettings({ ...settings, theme });
+  }
+
+  /** T: claro ↔ oscuro; desde Sistema, al contrario del que se ve (tasks.md, tabla de atajos). */
+  function toggleTheme(): void {
+    setTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+  }
+
+  function toggleInvert(): void {
+    saveSettings({ ...settings, invertPages: !settings.invertPages });
+  }
+
+  // --- Caída del motor (F-06, P5) ---
+
+  function replaceTab(uid: number, patch: Partial<Tab>): void {
+    tabs = { ...tabs, list: tabs.list.map((t) => (t.uid === uid ? { ...t, ...patch } : t)) };
+  }
+
+  /**
+   * El Worker murió y ya hay otro. La pestaña cuyo documento estaba en curso muestra el aviso y no
+   * se reabre (sin bucles de caídas); las demás se reabren solas en su página, su zum y su giro.
+   */
+  async function recoverFromCrash(suspects: ReadonlySet<DocumentId>): Promise<void> {
+    captureActive();
+    saver.flush();
+    passwordQueue = [];
+    inFlight.clear();
+    opening = [];
+    const lost = tabs.list.filter((t) => t.status === 'open');
+    for (const tab of lost) tab.search.stop();
+    tabs = {
+      ...tabs,
+      list: tabs.list.map((t) =>
+        t.status !== 'open' ? t : { ...t, status: suspects.has(t.docId) ? 'failed' : 'reopening' },
+      ),
+    };
+    for (const tab of lost) {
+      if (suspects.has(tab.docId)) continue;
+      try {
+        const fresh = await platform.reopen(tab.file);
+        const { id } = await engine.open(fresh.data, tab.password);
+        if (!tabs.list.some((t) => t.uid === tab.uid)) {
+          engine.close(id).catch(() => {}); // se cerró mientras se reabría
+          continue;
+        }
+        replaceTab(tab.uid, { docId: id, status: 'open' });
+        // La búsqueda que se cortó sigue desde donde estaba la pestaña.
+        const s = tab.search;
+        if (s.query.trim() !== '' && !s.done) {
+          void s.start(engine, id, s.query, tab.sizes.length, tab.place?.page ?? 0, (match) => {
+            if (active?.uid === tab.uid) viewer?.showMatch(match);
+          });
+        }
+      } catch {
+        replaceTab(tab.uid, { status: 'failed' });
+        notice = { key: 'error.reopen', values: { name: tab.name } };
+      }
+    }
+  }
+
+  // --- Teclado (tabla de atajos, T-09) ---
+
+  function onKeyDown(event: KeyboardEvent) {
+    // Con un diálogo modal, ningún atajo de la app.
+    if (passwordFor || goToOpen || pendingLink || event.defaultPrevented) return;
+    const target = event.target instanceof Element ? event.target : null;
+    const where = target?.closest('.viewer') ? 'reader' : 'app';
+    switch (matchShortcut(event, platform.kind, where, { mac })) {
+      case 'open':
+        event.preventDefault();
+        openDialog();
+        break;
+      case 'closeTab':
+        event.preventDefault();
+        if (active) close(active.uid);
+        break;
+      case 'nextTab':
+        event.preventDefault();
+        cycle(1);
+        break;
+      case 'previousTab':
+        event.preventDefault();
+        cycle(-1);
+        break;
+      // Sin el zum propio del navegador, haya o no documento.
+      case 'zoomIn':
+        event.preventDefault();
+        viewer?.zoomStep(1);
+        break;
+      case 'zoomOut':
+        event.preventDefault();
+        viewer?.zoomStep(-1);
+        break;
+      case 'goToPage':
+        event.preventDefault();
+        openGoTo();
+        break;
+      case 'togglePanel':
+        event.preventDefault();
+        togglePanel();
+        break;
+      case 'rotateRight':
+        event.preventDefault();
+        rotate(1);
+        break;
+      case 'rotateLeft':
+        event.preventDefault();
+        rotate(-1);
+        break;
+      // La búsqueda de la app sustituye a la del navegador, que no ve el texto pintado (tasks.md).
+      case 'find':
+        event.preventDefault();
+        searchBox?.focus();
+        break;
+      case 'findNext':
+        event.preventDefault();
+        stepSearch(1);
+        break;
+      case 'findPrevious':
+        event.preventDefault();
+        stepSearch(-1);
+        break;
+      case 'toggleTheme':
+        event.preventDefault();
+        toggleTheme();
+        break;
+      case 'invertPages':
+        event.preventDefault();
+        toggleInvert();
+        break;
+    }
+  }
+
+  function onTabMouseDown(event: MouseEvent) {
+    if (event.button === 1) event.preventDefault(); // sin el desplazamiento automático del clic central
+  }
+
+  function onTabAuxClick(event: MouseEvent, uid: number) {
+    if (event.button !== 1) return;
+    event.preventDefault();
+    close(uid);
+  }
+
+  onMount(() => {
+    engine.onCrash = (_, suspects) => void recoverFromCrash(suspects);
+    const stopListening = platform.onOpenRequest({
+      hover: (value) => (hovering = value),
+      file: (file) => void openFile(file),
+      error: (error, name) => readFailed(error, name),
+    });
+    platform.onClose(flushPosition);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') void flushPosition();
+    };
+    const onPageHide = () => void flushPosition();
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('pagehide', onPageHide);
+    const stopPageZoom = platform.kind === 'desktop' ? blockPageZoom() : () => {};
+
+    platform.readSettings().then(
+      (saved) => {
+        settings = saved;
+        stopTheme();
+        stopTheme = applyTheme(saved.theme);
+      },
+      () => {},
+    );
+    void refreshRecents();
+    platform.startupFile().then(
+      (file) => file && openFile(file),
+      (error: unknown) => readFailed(error, null),
+    );
+
+    if (harness) {
+      // Solo con `?harness` en la URL (tests de extremo a extremo): el motor, la plataforma, las
+      // pestañas y la posición guardada de la activa.
+      Object.assign(window, {
+        __harness: {
+          engine,
+          platform,
+          docId: () => active?.docId ?? null,
+          tabs: () =>
+            tabs.list.map((t) => ({
+              docId: t.docId,
+              name: t.name,
+              key: t.key,
+              status: t.status,
+              page: t === active ? currentPage : (t.place?.page ?? 0),
+              zoom: $state.snapshot(t.view.zoom),
+              rotation: t.view.rotation,
+            })),
+          search: () => {
+            const s = active?.search;
+            return s ? { query: s.query, count: s.matches.length, current: s.current, done: s.done } : null;
+          },
+          // CA21: una petición lenta sobre ese documento y la caída del Worker por el camino de una real.
+          killWorker: (docId: DocumentId, afterMs = 300) =>
+            engine.crashForTest(docId, afterMs).catch(() => {}),
+          savedPosition: async () => {
+            const key = active?.key;
+            if (!key) return null;
+            return (await platform.recentFiles()).find((e) => e.key === key)?.position ?? null;
+          },
+        },
+      });
+    }
+    return () => {
+      stopListening();
+      stopTheme();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('pagehide', onPageHide);
+      stopPageZoom();
+    };
+  });
+
+  /**
+   * Escritorio: el pellizco de WebView2 está activo para que llegue al visor como Ctrl+rueda (CA4;
+   * src-tauri, `enable_pinch`), pero su zum de página nunca amplía la interfaz. Fuera del visor,
+   * Ctrl+rueda y el pellizco del touchpad no hacen nada; el táctil no pellizca la interfaz.
+   */
+  function blockPageZoom(): () => void {
+    const onWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) event.preventDefault();
+    };
+    window.addEventListener('wheel', onWheel, { passive: false });
+    const root = document.documentElement;
+    root.style.touchAction = 'pan-x pan-y';
+    return () => {
+      window.removeEventListener('wheel', onWheel);
+      root.style.touchAction = '';
+    };
+  }
+</script>
+
+<svelte:window onkeydown={onKeyDown} />
+
+<div class="app">
+  <header class="bar">
+    <div class="tabs" role="tablist" aria-label={t('tabs.label')}>
+      {#each tabs.list as tab (tab.uid)}
+        <div
+          class="tab"
+          class:active={tab.uid === tabs.active}
+          role="presentation"
+          onmousedown={onTabMouseDown}
+          onauxclick={(e) => onTabAuxClick(e, tab.uid)}
+        >
+          <button
+            type="button"
+            role="tab"
+            class="tab-name"
+            aria-selected={tab.uid === tabs.active}
+            title={tab.name}
+            onclick={() => activate(tab.uid, false)}
+          >
+            {tab.name}
+          </button>
+          <button
+            type="button"
+            class="tab-close"
+            aria-label={t('tabs.close', { name: tab.name })}
+            title={t('tabs.close', { name: tab.name })}
+            onclick={() => close(tab.uid)}
+          >
+            <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+              <path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+            </svg>
+          </button>
+        </div>
+      {/each}
+    </div>
+    {#if active}
+      {@const tab = active}
+      {#key tab.uid}
+        <SearchBox
+          bind:this={searchBox}
+          query={tab.search.query}
+          current={tab.search.current}
+          total={tab.search.matches.length}
+          done={tab.search.done}
+          keys={searchKeys}
+          oninput={search}
+          onstep={stepSearch}
+          onclose={closeSearch}
+        />
+      {/key}
+      <ZoomControl zoom={tab.view.zoom} onchange={(zoom) => setZoom(tab, zoom)} />
+    {/if}
+    <Menu
+      {recents}
+      {openKey}
+      {closeKey}
+      {viewKeys}
+      {nightKeys}
+      theme={settings.theme}
+      invert={settings.invertPages}
+      ontheme={setTheme}
+      oninvert={toggleInvert}
+      canClose={active !== null}
+      onshow={refreshRecents}
+      onopen={openDialog}
+      onrecent={openRecent}
+      onclosetab={() => active && close(active.uid)}
+      ongotopage={openGoTo}
+      ontogglepanel={togglePanel}
+      onrotate={rotate}
+    />
+  </header>
+
+  {#if notice}
+    <div class="notice" role="alert">
+      <span>{t(notice.key, notice.values)}</span>
+      <button type="button" onclick={() => (notice = null)} aria-label={t('notice.dismiss')}>
+        <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
+          <path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
+        </svg>
+      </button>
+    </div>
+  {/if}
+
+  <main class="main">
+    {#if active && active.status !== 'open'}
+      {@const tab = active}
+      <!-- Caída del motor (F-06): la pestaña en curso muestra el aviso; las demás, mientras se reabren. -->
+      {#if tab.status === 'failed'}
+        <div class="tab-failure" role="alert">{t('error.engine_crashed_tab', { name: tab.name })}</div>
+      {:else}
+        <p class="status" role="status">{t('status.opening', { name: tab.name })}</p>
+      {/if}
+    {:else if active}
+      {@const tab = active}
+      {#if panelOpen}
+        <SidePanel
+          {engine}
+          id={tab.docId}
+          sizes={tab.sizes}
+          rotation={tab.view.rotation}
+          invert={settings.invertPages}
+          current={currentPage}
+          bind:view={panelView}
+          onpage={(index) => viewer?.goToPage(index)}
+          onbookmark={onBookmark}
+        />
+      {/if}
+      {#key tab.uid}
+        <Viewer
+          bind:this={viewer}
+          {engine}
+          id={tab.docId}
+          name={tab.name}
+          sizes={tab.sizes}
+          zoom={tab.view.zoom}
+          rotation={tab.view.rotation}
+          initial={tab.place}
+          autofocus={takeFocusFlag()}
+          invert={settings.invertPages}
+          matches={tab.search.matches}
+          currentMatch={tab.search.current}
+          onpainted={onPainted}
+          onposition={(place) => onPosition(tab, place)}
+          onzoom={(zoom) => setZoom(tab, zoom)}
+          onpage={(index) => (currentPage = index)}
+          onlink={onLink}
+        />
+      {/key}
+    {:else}
+      <EmptyScreen {recents} {openKey} onopen={openDialog} onrecent={openRecent} />
+    {/if}
+    {#if opening.length > 0}
+      <p class="status" role="status">{t('status.opening', { name: opening[opening.length - 1] })}</p>
+    {/if}
+  </main>
+
+  {#if hovering}
+    <div class="drop-hint"><p>{t('drop.hint')}</p></div>
+  {/if}
+</div>
+
+{#if passwordFor}
+  {#key passwordFor}
+    <PasswordDialog name={passwordFor.name} onsubmit={tryPassword} oncancel={cancelPassword} />
+  {/key}
+{/if}
+
+{#if goToOpen && active}
+  <GoToDialog
+    count={active.sizes.length}
+    current={currentPage + 1}
+    ongo={goToPage}
+    oncancel={() => {
+      goToOpen = false;
+      void backToViewer();
+    }}
+  />
+{/if}
+
+{#if pendingLink}
+  <LinkDialog
+    url={pendingLink}
+    desktop={platform.kind === 'desktop'}
+    onopen={openLink}
+    oncancel={cancelLink}
+  />
+{/if}
+
+<style>
+  :global(html),
+  :global(body) {
+    margin: 0;
+    height: 100%;
+    font-family: system-ui, sans-serif;
+    font-size: 14px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  :global(#app) {
+    height: 100%;
+  }
+  :global(button) {
+    font: inherit;
+    cursor: default;
+  }
+  :global(button.primary) {
+    padding: 0.4rem 0.9rem;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--accent);
+    color: var(--surface);
+  }
+  :global(button:not(.primary, [role='tab'], [role='menuitem'], .tab-close, .menu-button)) {
+    padding: 0.35rem 0.8rem;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+  }
+  :global(:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .app {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+  }
+  .bar {
+    display: flex;
+    align-items: stretch;
+    gap: 0.5rem;
+    box-sizing: border-box;
+    height: 40px;
+    padding: 0 6px 0 0;
+    border-bottom: 1px solid var(--border);
+    background: var(--surface);
+    flex-shrink: 0;
+  }
+  .tabs {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    align-items: stretch;
+    overflow: hidden;
+  }
+  .tab {
+    display: flex;
+    align-items: center;
+    min-width: 4.5rem;
+    max-width: 14rem;
+    flex: 0 1 14rem;
+    box-sizing: border-box;
+    border-top: 2px solid transparent;
+    border-right: 1px solid var(--border);
+    color: var(--text-secondary);
+  }
+  .tab.active {
+    border-top-color: var(--accent);
+    background: var(--reading);
+    color: var(--text);
+  }
+  .tab-name {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0 0.25rem 0 0.75rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab-close {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    margin-right: 6px;
+    padding: 0;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+  }
+  .tab-close:hover {
+    background: var(--border);
+  }
+  .notice {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 1rem;
+    padding: 0.5rem 0.75rem;
+    background: var(--error-background);
+    color: var(--error-text);
+    flex-shrink: 0;
+  }
+  .notice button {
+    display: grid;
+    place-items: center;
+    padding: 0.3rem;
+    border: 0;
+    background: transparent;
+    color: inherit;
+  }
+  .main {
+    position: relative;
+    display: flex;
+    flex-direction: row;
+    flex: 1;
+    min-height: 0;
+  }
+  .status {
+    position: absolute;
+    bottom: 1rem;
+    left: 50%;
+    transform: translateX(-50%);
+    margin: 0;
+    padding: 0.35rem 0.8rem;
+    border-radius: 999px;
+    background: rgb(20 20 20 / 80%);
+    color: #fff;
+  }
+  .tab-failure {
+    flex: 1;
+    align-self: flex-start;
+    margin: 2rem;
+    padding: 0.75rem 1rem;
+    border-radius: 6px;
+    background: var(--error-background);
+    color: var(--error-text);
+  }
+  .drop-hint {
+    position: fixed;
+    inset: 0;
+    z-index: 30;
+    display: grid;
+    place-items: center;
+    pointer-events: none;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    outline: 3px dashed var(--accent);
+    outline-offset: -10px;
+  }
+  .drop-hint p {
+    padding: 0.6rem 1.2rem;
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    font-size: 1.1rem;
+  }
+</style>

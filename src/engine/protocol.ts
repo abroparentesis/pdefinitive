@@ -1,0 +1,226 @@
+/**
+ * Contrato del motor (ADR-002): tipos compartidos entre el hilo de la interfaz y el Worker.
+ * Todo es asíncrono y por identificador de documento.
+ */
+
+export type DocumentId = number;
+
+/** Tamaño de una página en puntos PDF (1/72 de pulgada), ya girada según su /Rotate. */
+export interface Size {
+  width: number;
+  height: number;
+}
+
+/**
+ * Tamaño en píxeles del mapa de bits de `render` para una página de `size` puntos a `scale` píxeles
+ * por punto. Es la cuenta del motor: la interfaz la usa para que el lienzo mida exactamente eso.
+ */
+export function bitmapSize(size: Size, scale: number): Size {
+  return {
+    width: Math.max(1, Math.round(size.width * scale)),
+    height: Math.max(1, Math.round(size.height * scale)),
+  };
+}
+
+/** Giro de la vista, en grados a la derecha (F-02). Solo la vista: el fichero no cambia. */
+export type Rotation = 0 | 90 | 180 | 270;
+
+export const ROTATIONS: readonly Rotation[] = [0, 90, 180, 270];
+
+/** Tamaño de la página tal como se ve con el giro: a 90° y 270°, ancho y alto se intercambian. */
+export function rotatedSize(size: Size, rotation: Rotation): Size {
+  return rotation % 180 === 0 ? size : { width: size.height, height: size.width };
+}
+
+/** Región de una página pintada (una tesela): en píxeles de dispositivo del mapa de bits entero, ya
+ *  girado, con origen arriba a la izquierda. */
+export interface Clip {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/**
+ * Página pintada (ADR-007): RGBA, `width * height * 4` bytes, en un ArrayBuffer que el Worker
+ * transfiere sin copia. Una vez pintado, la interfaz lo devuelve con `Engine.recycle`.
+ */
+export interface RenderedPage {
+  width: number;
+  height: number;
+  pixels: ArrayBuffer;
+}
+
+/** Rectángulo en el espacio de usuario PDF de la página: puntos, origen abajo a la izquierda. */
+export interface Rect {
+  left: number;
+  bottom: number;
+  right: number;
+  top: number;
+}
+
+/** Color RGB 0–255 y opacidad 0–1. */
+export interface Color {
+  r: number;
+  g: number;
+  b: number;
+  opacity: number;
+}
+
+export interface OpenDocument {
+  id: DocumentId;
+  pageCount: number;
+}
+
+export interface Annotation {
+  subtype: string;
+}
+
+/** Destino en el documento: página (desde 0) y, si lo trae, el punto que va arriba a la izquierda,
+ *  en el espacio de usuario PDF de esa página. `Engine.locate` lo lleva a la página mostrada. */
+export interface Destination {
+  page: number;
+  x: number | null;
+  y: number | null;
+}
+
+/** Destino en la página mostrada (con su /Rotate y su caja): fracción del ancho y del alto, desde
+ *  arriba a la izquierda; `null` donde el destino no da posición. */
+export interface Place {
+  page: number;
+  left: number | null;
+  top: number | null;
+}
+
+export interface OutlineItem {
+  title: string;
+  dest: Destination | null;
+  children: OutlineItem[];
+}
+
+/** Lo que hace un enlace. De las acciones que no son ir a un destino ni una URI, solo el tipo:
+ *  la app no las ejecuta nunca (spec, F-03). */
+export type LinkTarget =
+  | { kind: 'internal'; dest: Destination }
+  | { kind: 'uri'; uri: string }
+  | { kind: 'other'; action: 'launch' | 'remote' | 'embedded' | 'unsupported' };
+
+/** Caja en la página mostrada (con su /Rotate y su caja): fracciones de su ancho y su alto, desde
+ *  arriba a la izquierda. */
+export interface Area {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+}
+
+export interface PageLink {
+  /** En puntos, en el espacio de usuario de la página. */
+  rect: Rect;
+  /** Dónde se ve en la página, sin el giro de la vista. */
+  area: Area;
+  target: LinkTarget;
+}
+
+/** Una coincidencia de la búsqueda (F-04): su página (desde 0) y sus cajas en la página mostrada,
+ *  una por tramo de línea. */
+export interface SearchMatch {
+  page: number;
+  areas: Area[];
+}
+
+/** Un trozo de texto de una página, en orden de lectura, con su caja en la página mostrada (F-05).
+ *  `newline`: empieza una línea nueva respecto al trozo anterior. */
+export interface TextRun {
+  text: string;
+  area: Area;
+  newline: boolean;
+}
+
+export type ErrorCode =
+  | 'format' // el fichero no es un PDF legible
+  | 'password' // falta la contraseña o no es correcta
+  | 'security' // esquema de seguridad no admitido
+  | 'document' // identificador desconocido o ya cerrado
+  | 'page' // número de página fuera de rango o página ilegible
+  | 'operation' // PDFium rechazó la operación
+  | 'cancelled' // la petición quedó obsoleta
+  | 'not_a_pdf' // D-04: los bytes que se iban a guardar no abren como PDF
+  | 'engine_crashed' // el Worker murió; se reinicia solo
+  | 'unknown';
+
+export interface SerializedError {
+  code: ErrorCode;
+  message: string;
+}
+
+export class EngineError extends Error {
+  readonly code: ErrorCode;
+  constructor(code: ErrorCode, message: string) {
+    super(message);
+    this.name = 'EngineError';
+    this.code = code;
+  }
+}
+
+/** Operaciones del Worker: nombre → [argumentos, resultado]. */
+export interface Operations {
+  open: [{ data: ArrayBuffer; password?: string }, OpenDocument];
+  fileId: [{ id: DocumentId }, string | null];
+  pageSizes: [{ id: DocumentId }, Size[]];
+  // `priority: 'low'`: se atiende cuando no queda ninguna otra petición en la cola (la baja
+  // resolución de las páginas que dejan de verse, tasks.md «Pintado a zum alto»).
+  // `rotation` y `clip`: el giro de la vista y una tesela (tasks.md «Pintado a zum alto»).
+  // `invert`: los colores de la página invertidos (F-08, tasks.md «Invertir páginas»).
+  render: [
+    {
+      id: DocumentId;
+      page: number;
+      scale: number;
+      priority?: 'low';
+      rotation?: Rotation;
+      clip?: Clip;
+      invert?: boolean;
+    },
+    RenderedPage,
+  ];
+  // Coincidencias de las páginas [from, to) (F-04): la interfaz pide tramos y cancela al cambiar el
+  // texto (tasks.md, «Búsqueda sin acentos»).
+  search: [{ id: DocumentId; query: string; from: number; to: number }, SearchMatch[]];
+  textRuns: [{ id: DocumentId; page: number }, TextRun[]];
+  // Abre y cierra unos bytes sin dejar ningún documento: D-04, antes de mandarlos a guardar.
+  verify: [{ data: ArrayBuffer }, void];
+  // Solo para el gancho de pruebas (CA21): ocupa el Worker un rato con ese documento y lo hace caer
+  // por el mismo camino que un fallo de PDFium.
+  crash: [{ id: DocumentId; afterMs: number }, void];
+  createHighlight: [{ id: DocumentId; page: number; rects: Rect[]; color: Color }, void];
+  annotations: [{ id: DocumentId; page: number }, Annotation[]];
+  outline: [{ id: DocumentId }, OutlineItem[]];
+  links: [{ id: DocumentId; page: number }, PageLink[]];
+  locate: [{ id: DocumentId; dest: Destination }, Place];
+  save: [{ id: DocumentId; incremental: boolean }, ArrayBuffer];
+  close: [{ id: DocumentId }, void];
+}
+
+export type OperationName = keyof Operations;
+
+export type WorkerRequest =
+  | { type: 'request'; num: number; op: OperationName; args: Operations[OperationName][0] }
+  | { type: 'cancel'; num: number }
+  // Píxeles de una página ya pintada, de vuelta al Worker para reutilizarlos (ADR-007).
+  | { type: 'recycle'; buffer: ArrayBuffer }
+  // La vista en reposo o desplazándose otra vez: en reposo, el Worker no guarda búferes (spare.ts).
+  | { type: 'rest'; resting: boolean };
+
+/** Posición en la cola del Worker de la petición que se atiende ahora: la primera sin prioridad baja. */
+export function nextInQueue(queue: readonly { args: unknown }[]): number {
+  const i = queue.findIndex((q) => (q.args as { priority?: string } | undefined)?.priority !== 'low');
+  return i >= 0 ? i : 0;
+}
+
+export type WorkerResponse =
+  | { type: 'ready' }
+  | { type: 'ok'; num: number; result: unknown }
+  | { type: 'error'; num: number; error: SerializedError }
+  // `num`: la petición que se estaba atendiendo al caer, si se sabe (F-06: su documento no se reabre).
+  | { type: 'crashed'; error: SerializedError; num?: number };
