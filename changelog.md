@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-10 — H2: borrador de la spec 002 (anotar y guardar)
+
+**Hecho.** `specs/002-anotar/spec.md`, en BORRADOR:
+- F-09 a F-11, la vista Anotaciones y D-02, con 21 criterios;
+- propone un fixture firmado (con `node-forge`, solo de desarrollo, BSD-3-Clause);
+- deja abiertas P1 a P4: deshacer, colores, handles de File System Access y ADR-003.
+
+Sin código ni `tasks.md` hasta que se apruebe.
+
+**Probado.** `pnpm test:rapido`.
+
 ## 2026-12-10 — CA4: las teselas se piden al parar, contado en fotogramas
 
 **Hecho.**
