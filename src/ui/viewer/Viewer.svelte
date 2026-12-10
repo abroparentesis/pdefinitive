@@ -28,7 +28,7 @@
   import { currentPixelRatio, watchPixelRatio } from './pixelRatio';
   import { rotateArea, rotatePoint } from './rotation';
   import { joinPieces, sliceOf, type Piece } from './selection';
-  import { TILE_DELAY_MS, needsTiles, planTiles, type Tile } from './tiles';
+  import { TILE_DELAY_MS, TILE_STILL_FRAMES, needsTiles, planTiles, type Tile } from './tiles';
   import {
     MAX_PERCENT,
     MIN_PERCENT,
@@ -117,7 +117,9 @@
    *  teselas), hasta el reposo: solo entonces vuelve al tope la base de las páginas con teselas. */
   let sustained = $state(false);
   let runStart = 0;
-  let lastScroll = 0;
+  /** Desde el último desplazamiento hubo una parada en que se pidieron teselas: el siguiente empieza
+   *  un tramo nuevo de `sustained`. */
+  let stoppedSinceScroll = true;
   const visible = $derived(visiblePages(layout, scrollTop, height));
   // En reposo (REST_MS sin desplazarse, el mismo de la resolución), el Worker suelta sus búferes para
   // reutilizar; al desplazarse otra vez vuelve a guardarlos (cierre de H1, RNF-03).
@@ -127,14 +129,19 @@
   /** «Página n de N» solo tras un desplazamiento del usuario, no al colocar la vista al abrir. */
   let showPill = $state(false);
 
-  // Teselas (tasks.md, «Teselas de detalle»): se planean con la vista de la última parada, unos
-  // TILE_DELAY_MS después del último desplazamiento o cambio de zum. El margen se decide al parar,
-  // no al empezar a desplazarse: si no, las del margen de la vista anterior ocuparían el Worker justo
-  // antes de pedir las de la nueva. En reposo (REST_MS), sin margen.
+  // Teselas (tasks.md, «Teselas de detalle»): se planean con la vista de la última parada, tras
+  // TILE_STILL_FRAMES fotogramas sin desplazamiento y al menos TILE_DELAY_MS desde el último
+  // desplazamiento o cambio de zum. El margen se decide al parar, no al empezar a desplazarse: si no,
+  // las del margen de la vista anterior ocuparían el Worker justo antes de pedir las de la nueva. En
+  // reposo (REST_MS), sin margen.
   let settled = $state<{ left: number; top: number; width: number; height: number; margin: boolean } | null>(
     null,
   );
-  let tileTimer: ReturnType<typeof setTimeout> | undefined;
+  let tileFrame = 0;
+  /** Eventos `scroll`, contados en el propio evento (antes de los fotogramas): así el bucle de las
+   *  teselas sabe si hubo desplazamiento entre dos de sus fotogramas. */
+  let scrollEvents = 0;
+  let lastScrollEvent = 0;
   const plan = $derived(
     settled ? planTiles(layout, settled, { margin: settled.margin }) : new Map<number, Tile[]>(),
   );
@@ -143,11 +150,26 @@
   const byPage = $derived(matchesByPage(matches, currentMatch));
 
   function scheduleTiles() {
-    clearTimeout(tileTimer);
-    tileTimer = setTimeout(() => {
+    cancelAnimationFrame(tileFrame);
+    const since = performance.now();
+    let seen = scrollEvents;
+    let still = 0;
+    const step = () => {
+      tileFrame = 0;
       if (destroyed || !container.isConnected) return;
+      if (scrollEvents !== seen) {
+        seen = scrollEvents;
+        still = 0;
+      } else still++;
+      const quiet = performance.now() - Math.max(since, lastScrollEvent);
+      if (still < TILE_STILL_FRAMES || quiet < TILE_DELAY_MS) {
+        tileFrame = requestAnimationFrame(step);
+        return;
+      }
+      stoppedSinceScroll = true;
       settled = { left: container.scrollLeft, top: container.scrollTop, width, height, margin: scrolling };
-    }, TILE_DELAY_MS);
+    };
+    tileFrame = requestAnimationFrame(step);
   }
 
   /** Ya se conoce el ancho y se aplicó (o se pidió) la posición inicial. */
@@ -485,7 +507,7 @@
       document.removeEventListener('copy', onCopy);
       stopWatching();
       clearTimeout(restTimer);
-      clearTimeout(tileTimer);
+      cancelAnimationFrame(tileFrame);
       cancelAnimationFrame(pinchFrame);
       container.removeEventListener('wheel', onWheel);
       window.removeEventListener('keydown', trackCtrl, true);
@@ -495,6 +517,8 @@
   });
 
   function onScroll() {
+    scrollEvents++;
+    lastScrollEvent = performance.now();
     if (framePending) return;
     framePending = true;
     requestAnimationFrame(() => {
@@ -509,8 +533,8 @@
       scrollLeft = container.scrollLeft;
       scrolling = true;
       const now = performance.now();
-      if (now - lastScroll > TILE_DELAY_MS) runStart = now;
-      lastScroll = now;
+      if (stoppedSinceScroll) runStart = now;
+      stoppedSinceScroll = false;
       if (!sustained && now - runStart >= SUSTAINED_SCROLL_MS) sustained = true;
       clearTimeout(restTimer);
       restTimer = setTimeout(() => {

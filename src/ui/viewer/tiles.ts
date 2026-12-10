@@ -7,8 +7,14 @@ import type { Size } from '../../engine/engine';
 import type { Layout } from './layout';
 
 export const TILE_SIZE = 1024;
-/** Tras el último desplazamiento o cambio de zum, se espera esto antes de pedir teselas. */
-export const TILE_DELAY_MS = 50;
+/**
+ * La vista cuenta como parada, y se piden teselas, tras TILE_STILL_FRAMES fotogramas seguidos sin
+ * desplazamiento y al menos TILE_DELAY_MS desde el último. Por fotogramas y no por un plazo fijo: con
+ * la máquina cargada, un fotograma de más de 50 ms bastaba para dar una parada falsa en medio de un
+ * desplazamiento seguido y pedir teselas que enseguida quedaban obsoletas. A 60 Hz, unos 33 ms.
+ */
+export const TILE_STILL_FRAMES = 2;
+export const TILE_DELAY_MS = 25;
 /** Límites de canvas de WebKit (Safari en iOS, el más estricto). Ningún lienzo los pasa. */
 export const MAX_CANVAS_SIDE = 4096;
 export const MAX_CANVAS_AREA = 16_777_216;

@@ -6,7 +6,7 @@
 ## 1. Visión
 Un lector de PDF gratuito, libre (MIT) y rápido, igual en Windows, Mac, Linux y la web. Muestra el PDF tal cual, sin reformatear, y cubre lo que la mayoría hace con Adobe: leer, buscar, subrayar, anotar, rellenar, firmar y organizar páginas. Todo se guarda dentro del propio PDF, en formato estándar.
 
-Se distingue por tres cosas: la misma aplicación en todas partes, una interfaz que no agobia y, en la fase 2, convertir las notas en apuntes.
+Se distingue por tres cosas: la misma aplicación en todas partes, una interfaz que no agobia y, en la fase 2 (opcional), convertir las notas en apuntes.
 
 **Público:** cualquiera que lea, estudie o firme PDF y quiera algo mejor y más limpio que Adobe Reader, sin cuentas ni nube.
 

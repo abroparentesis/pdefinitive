@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-10 — CA4: las teselas se piden al parar, contado en fotogramas
+
+**Hecho.**
+- CA4 de teselas tardaba 327–330 ms con batería (tope 300), y una vez 405 ms enchufado dentro de la pasada de Playwright. Desglose en Chromium, enchufado, mediana / p95 en ms: retardo hasta pedir teselas 59 / 63 con un worker y 61 / 72 con seis a la vez; render de las teselas en el Worker 41 / 66 y 88 / 156; pintado 7–22. Al parar, el Worker estaba libre en las 56 pasadas.
+- La vista cuenta como parada tras 2 fotogramas sin desplazamiento y al menos 25 ms (`tiles.ts`); antes, un plazo fijo de 50 ms. Retardo: 35 / 50 con un worker y 42 / 56 con seis. Con la máquina cargada, el plazo fijo daba paradas falsas en medio de un desplazamiento seguido (1 de 3 pasadas pidió 5 teselas); contando fotogramas, ninguna. Las obsoletas se siguen cancelando. El tope de CA4 sigue en 300 ms.
+- `tiles.spec.ts`: test nuevo; durante un desplazamiento seguido no se pide ninguna tesela, y al parar sí.
+- `tasks.md` («Teselas de detalle»): la regla nueva y el desglose. `brief.md` §1: la fase 2 es opcional.
+
+**Probado.** Enchufado.
+- `tiles.spec` 10 veces seguidas: las 40 medidas de CA4, por debajo de 300 ms (mediana 93, p95 112, máximo 113); el test del desplazamiento seguido, 10/10.
+- Obsoletas: tras un salto, en cuanto sale la primera petición, otro salto lejos: 1–2 de las 6 teselas se cancelan (las demás ya estaban pintadas).
+- CA5 en alta-densidad con la GPU integrada (`--ca5 --pages 60`): OK; picos 609 / 583 / 674 MB y reposos 351 / 345 (al cierre de H1, 608 / 595 / 639 y 348 / 342).
+- `pnpm test`: todo OK en 284 s (rápida 27 s, build web 2 s, Playwright 157 s con 113 OK y 11 saltados, licencias 4 s, build de Tauri 44 s, escritorio 49 s con 16/16).
+
+**Abierto.** Sin medir con batería.
+
 ## 2026-12-10 — Brief v1.1: alcance de la v1.0 (decisión del mantenedor)
 
 **Hecho.**

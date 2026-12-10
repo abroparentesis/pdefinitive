@@ -7,6 +7,8 @@
 // - Sin costuras: las teselas de la zona visible la cubren entera, sin huecos ni solapes, y juntas
 //   coinciden con un único render del motor de toda la zona. PDFium no da exactamente los mismos
 //   píxeles al mover el origen del mapa de bits (core.ts, TILE_MARGIN): ahí se admiten ±2 niveles.
+// - Durante un desplazamiento seguido no se pide ninguna tesela: se piden al parar (tiles.ts,
+//   TILE_STILL_FRAMES).
 import { expect, fixtureCopy, openPainted, scrollToPage, setZoom, test, type HarnessWindow } from './base';
 
 const TILE_DEADLINE_MS = 300;
@@ -152,3 +154,60 @@ for (const dpr of [1.5, 2]) {
     }
   });
 }
+
+test.describe('sustained scroll', () => {
+  test.use({ deviceScaleFactor: 2, viewport: { width: 1000, height: 700 } });
+
+  test('CA4: no tile is requested during a sustained scroll, only after it stops', async ({
+    page,
+    tmp,
+    browserName,
+  }) => {
+    test.skip(browserName !== 'chromium', 'teselas: solo en Chromium (tasks.md, «Reparto»)');
+    await page.goto('/?harness');
+    await openPainted(page, fixtureCopy(tmp, 'varias-paginas.pdf'));
+    await setZoom(page, '300 %');
+    await scrollToPage(page, 2);
+    await page.waitForTimeout(1200); // en reposo, con las teselas de esta vista pintadas
+
+    // 1,5 s a 1.200 px/s, moviendo la vista en cada fotograma; luego, quieta. Una tesela se pide al
+    // montarse: toda tesela que aparece y no estaba es una petición nueva.
+    const result = await page.evaluate(async () => {
+      const v = document.querySelector<HTMLElement>('.viewer')!;
+      const key = (t: HTMLElement) =>
+        `${t.closest<HTMLElement>('[data-page]')?.dataset.page}:${t.dataset.tile}`;
+      const before = new Set(Array.from(v.querySelectorAll<HTMLElement>('canvas.tile'), key));
+      const added: { key: string; at: number }[] = [];
+      const observer = new MutationObserver((records) => {
+        for (const r of records)
+          for (const node of r.addedNodes) {
+            if (!(node instanceof HTMLElement)) continue;
+            const tiles = node.matches('canvas.tile')
+              ? [node]
+              : Array.from(node.querySelectorAll<HTMLElement>('canvas.tile'));
+            for (const t of tiles)
+              if (!before.has(key(t))) added.push({ key: key(t), at: performance.now() });
+          }
+      });
+      observer.observe(v, { subtree: true, childList: true });
+      const frame = () => new Promise<number>((r) => requestAnimationFrame(r));
+      const start = await frame();
+      let last = start;
+      let now = start;
+      while (now - start < 1500) {
+        v.scrollTop += 1200 * ((now - last) / 1000) || 20;
+        last = now;
+        now = await frame();
+      }
+      const stop = performance.now();
+      while (performance.now() - stop < 1000 && !added.some((a) => a.at > stop)) await frame();
+      observer.disconnect();
+      return {
+        during: added.filter((a) => a.at <= stop).map((a) => a.key),
+        after: added.filter((a) => a.at > stop).length,
+      };
+    });
+    expect(result.during, 'teselas pedidas durante el desplazamiento').toEqual([]);
+    expect(result.after, 'teselas pedidas al parar').toBeGreaterThan(0);
+  });
+});
