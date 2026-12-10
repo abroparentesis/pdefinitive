@@ -1,13 +1,14 @@
 # 002 — Anotar y guardar (H2)
 
-> **Estado:** BORRADOR (2026-12-10), pendiente de aprobación del mantenedor.
-> **Hito:** H2 (brief §6): F-09 a F-11, más la deuda D-02 de `specs/000-viabilidad/tasks.md`. Criterio clave del brief: lo guardado se ve en Edge y en Adobe. Plan mínimo del mantenedor: lo que el brief asigna a H2, sin añadidos.
-> **Sin decidir:** P1 a P4 («Preguntas abiertas»).
+> **Estado:** APROBADA (2026-12-10).
+> **Hito:** H2 (brief §6): F-09 a F-11, más la deuda D-02 de `specs/000-viabilidad/tasks.md`. Criterio clave del brief: lo guardado se ve en Edge y en Adobe. Plan mínimo del mantenedor: lo que el brief asigna a H2, más deshacer y rehacer (P1).
+> **Decisiones del mantenedor (2026-12-10):** las preguntas P1 a P4 del borrador están resueltas y recogidas donde tocan: deshacer y rehacer (P1), los colores (P2), los handles de File System Access (P3, en F-11) y ADR-003 (P4, abajo). La maqueta de «Aspecto» se aprobó el mismo día.
+> **ADR-003 (P4):** no se divide. H2 confirma sobre la app que corre lo que le toca: las anotaciones de marcado y las notas con apariencia generada, el guardado incremental, la escritura atómica con comprobación, y File System Access o descarga en la web. Sigue PROPUESTA y pasa a ACEPTADA al cerrar H3, cuando también estén confirmados los formularios y la firma visual. Organizar páginas (guardado completo, con aviso si hay firmas) queda como decisión de principio para después de la v1.0 (H4).
 
 ## Objetivo
 Marcar y comentar un PDF y guardarlo en el propio fichero, igual en la web y en el escritorio:
 - resaltar, subrayar y tachar texto, y añadir notas;
-- revisar, editar y borrar lo anotado;
+- revisar, editar y borrar lo anotado, y deshacer y rehacer lo hecho desde el último guardado;
 - guardar sin poner nunca en riesgo el fichero del usuario (constitución §3), y que lo guardado se vea bien en Edge y en Adobe.
 
 A primera vista no cambia nada: las herramientas aparecen con la selección o con la anotación, y se recogen después.
@@ -15,12 +16,16 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
 ## Requisitos
 
 ### F-09 Subrayar
-- Al seleccionar texto, la pastilla flotante (F-05) suma Resaltar, Subrayar y Tachar, además de Nota (F-10) y Copiar (brief §5).
-- Colores: unos pocos fijos (P2). La pastilla deja elegirlo antes de crear.
+- Al seleccionar texto, la pastilla flotante (F-05) suma Resaltar, Subrayar y Tachar, además de Nota (F-10), la paleta y Copiar (brief §5).
+- **Colores (P2):** cinco fijos, los mismos para las tres marcas: amarillo #FFD400, verde #8EDE6B, azul #5CACFF, rosa #FF8FCA y rojo #E5484D.
+  - Verde, azul y rosa los ajustó el mantenedor el mismo día. Con los primeros que eligió (#7ED957, #6CB4FF y #FF8AC8), azul y rosa tenían la misma luminancia, y el verde casi la del naranja de la búsqueda.
+  - El color elegido en la pastilla vale para la siguiente marca, sea cual sea, y se recuerda en los ajustes (ADR-004). Al empezar, amarillo.
+  - El resaltado se ve con fusión «multiplicar», para que el texto se lea.
+  - `tasks.md` fija el `/C` exacto de cada color y el test de contraste (ver «Aspecto»).
 - Lo creado es una anotación PDF estándar (ADR-003):
   - `Highlight`, `Underline` o `StrikeOut`;
   - con `QuadPoints` que cubren el texto seleccionado, un cuadrilátero por línea;
-  - con color (`/C`) y, en el resaltado, opacidad;
+  - con color (`/C`) y opacidad (`/CA`);
   - con apariencia generada (`/AP`), para que se vea en cualquier lector;
   - con nombre propio (`/NM`) y fecha de modificación (`/M`).
 - Una selección que cruza dos páginas crea una anotación en cada una.
@@ -39,11 +44,11 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
   - «Añadir nota», desde el menú o con su atajo; un clic en la página la coloca y abre su editor; Esc cancela;
   - es una anotación `Text` con su icono y su `Popup` (ADR-003).
 - **Pastilla de la anotación:**
-  - un clic en un resaltado, subrayado, tachado o en el icono de una nota la selecciona y saca su pastilla: color, nota y borrar;
+  - un clic en un resaltado, subrayado, tachado o en el icono de una nota la selecciona y saca su pastilla: color (salvo en una nota suelta), nota y borrar;
   - Esc o un clic fuera la deselecciona.
 - **Editar:**
   - el color de un resaltado, subrayado o tachado, entre los fijos;
-  - el texto de cualquier nota, en texto plano, en su editor. Lo escrito se aplica al salir del editor (clic fuera o Ctrl+Enter); Esc descarta lo escrito desde que se abrió.
+  - el texto de cualquier nota, en texto plano, en su editor. Lo escrito se aplica al salir del editor (clic fuera, Ctrl+Enter o «Listo»); Esc descarta lo escrito desde que se abrió.
 - **Borrar:**
   - desde la pastilla, o con Supr con la anotación seleccionada;
   - borrar un resaltado borra también su nota y su `Popup`;
@@ -55,13 +60,20 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
 ### Vista Anotaciones del panel lateral
 - Es la tercera vista del panel: Miniaturas | Índice | Anotaciones (spec 001, F-03, la anunciaba). Se abre con F4 o desde el menú, como el panel. Sin botón fijo.
 - Lista las anotaciones de F-09 y F-10 del documento, en orden de página y de posición. De cada una muestra:
-  - el tipo y el color;
-  - la página;
-  - el principio de su nota o del texto marcado.
-- Un clic lleva a la anotación (la deja a la vista) y la selecciona.
-- Se actualiza al crear, editar o borrar.
+  - una barra de su color;
+  - «Tipo · pág. n», y «· con nota» si la tiene;
+  - el texto marcado, entre comillas;
+  - el comienzo de su nota.
+- Un clic lleva a la anotación (la deja a la vista) y la selecciona. La entrada de la anotación seleccionada va resaltada.
+- Se actualiza al crear, editar o borrar, y al deshacer y rehacer.
 - Si no hay ninguna, la vista lo dice.
 - La lista se lee en el Worker y por partes, como la búsqueda (F-04): la interfaz no se congela con el PDF de 1.000 páginas. Está virtualizada: nunca más de 30 elementos en el DOM.
+
+### Deshacer y rehacer (P1)
+- **Deshacer** (Ctrl+Z) y **Rehacer** (Ctrl+Y o Ctrl+Shift+Z), también en el menú. Dentro de un campo de texto (el editor de nota, la búsqueda) mandan los del campo.
+- Se deshacen y se rehacen crear, cambiar de color, editar una nota y borrar.
+- Solo los cambios desde el último guardado: guardar vacía el historial. Cada pestaña tiene el suyo.
+- El historial es la lista de cambios de la sesión que usan D-02 y la caída del Worker (F-11).
 
 ### F-11 Guardar
 - **Guardar** (Ctrl+S, y en el menú) escribe en el mismo fichero, siempre de forma incremental (constitución §3). Los bytes del fichero tal como estaba quedan al principio del resultado, sin cambiar ninguno.
@@ -75,7 +87,7 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
 - **Web** (ADR-003):
   - Con File System Access (Chromium): abrir usa su selector y soltar obtiene el handle del fichero, para poder escribir en él. Guardar pide permiso de escritura la primera vez y escribe con `createWritable`, que escribe aparte y sustituye el fichero al cerrar. Guardar como usa `showSaveFilePicker`.
   - Sin esa API (Firefox, Safari), abrir sigue como en H1, y Guardar y Guardar como descargan una copia con el nombre del documento. La app dice que se ha descargado una copia y no ha cambiado el original. Es una diferencia declarada (constitución §6).
-  - Qué se guarda de los handles para los recientes es P3.
+  - No se guarda ningún handle (P3). ADR-004 no cambia: Guardar usa el handle de la sesión, y un reciente de la web sigue abriendo el diálogo, como en H1.
 - **D-02, guardar desde un documento abierto aparte:**
   - El guardado no sale del documento que se está viendo. Sale de otro documento del motor, abierto con los bytes del fichero tal como está guardado, al que se aplican los cambios de la sesión (crear, editar y borrar anotaciones). Ese documento se cierra al terminar.
   - Así, el anexo incremental solo lleva lo que cambió, y no crece por haber recorrido, buscado o pintado el documento. En H0, el anexo ocupaba el 97 % del original con el PDF de 1.005 páginas y el 101 % con el fixture.
@@ -87,7 +99,7 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
     - fichero bloqueado por otra app, o de solo lectura;
     - la app se cierra o muere a mitad de guardar. El destino queda entero, el antiguo o el nuevo, nunca a medias, y el temporal que quede se borra en el siguiente guardado de esa carpeta o en el siguiente arranque;
     - fichero cambiado por otra app desde que se abrió o se guardó por última vez (tamaño o fecha distintos). La app lo dice, no escribe nada y ofrece Guardar como…. No hay «sobrescribir»: si se quiere, se elige el mismo fichero en Guardar como, y el sistema pide confirmación.
-  - Un PDF con contraseña se guarda cifrado igual que estaba: al reabrirlo pide la misma contraseña.
+  - Un PDF con contraseña se guarda cifrado igual que estaba: al reabrirlo pide la misma contraseña. Si en algún caso no se puede conservar el cifrado, la app no guarda y lo dice: nunca escribe una copia descifrada.
 - **Aviso de cambios sin guardar:**
   - al cerrar una pestaña con cambios (la ×, Ctrl+W o clic central), un diálogo propio: Guardar, No guardar o Cancelar;
   - al cerrar la ventana o la app (escritorio), el mismo diálogo por cada pestaña con cambios, antes de guardar la posición (F-07) y cerrar;
@@ -104,11 +116,20 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
 - El gancho de pruebas (`?harness`) sigue para los criterios que lo usan. D-03, antes de H5.
 
 ## Aspecto
-Sin maqueta propia: el estilo de la 001.
-- Los botones nuevos de la pastilla van con icono y texto de ayuda, como «Copiar».
-- La paleta va en la misma pastilla.
-- El editor de nota es una tarjeta pequeña junto a la anotación, con el estilo del diálogo de contraseña.
-- Los colores fijos se deciden en P2. Cada uno se distingue también por luminosidad de los demás, y del amarillo y el naranja de la búsqueda.
+Maqueta aprobada por el mantenedor el 2026-12-10. Lo que no dibuja sigue el estilo de la 001.
+- **Pastilla de selección**, oscura, como la de «Copiar», en tres grupos:
+  - los iconos Resaltar, Subrayar, Tachar y Nota, cada uno con su texto de ayuda;
+  - los cinco colores, en círculo; el elegido, con un anillo;
+  - «Copiar», con texto.
+- **Pastilla de una anotación seleccionada:** colores | Nota | Borrar (Supr). En una nota suelta, sin colores (F-10). La anotación seleccionada lleva un contorno de acento.
+- **Editor de nota:** una tarjeta de unos 280 px junto a la anotación, con un punto de su color, «Nota · pág. n», el texto, la ayuda «Ctrl+Intro cierra · Esc descarta» y un botón «Listo», que también cierra y aplica.
+- **Nota suelta:** un icono de bocadillo amarillo, de unos 26 px.
+- **Vista Anotaciones:** la tercera pestaña del panel. Cada entrada lleva una barra de su color, «Tipo · pág. n» (y «· con nota» si la tiene), el texto marcado entre comillas y el comienzo de la nota. La entrada de la anotación seleccionada, resaltada.
+- **Cambios sin guardar:** un punto de acento de 8 px delante del nombre de la pestaña, con la ayuda «Cambios sin guardar».
+- **Menú:** Guardar (Ctrl+S) y Guardar como… (Ctrl+Mayús+S) en un grupo; Añadir nota, Deshacer (Ctrl+Z) y Rehacer (Ctrl+Y) en otro.
+- **Diálogo al cerrar con cambios:** «¿Guardar los cambios de <nombre>?», con el texto «Tienes anotaciones sin guardar. Si cierras sin guardar, se perderán.» y los botones Guardar (principal), No guardar y Cancelar.
+- **Avisos de guardado:** el de error lleva título, explicación y la acción «Guardar como…» cuando aplica. La copia descargada se avisa con «Se ha descargado una copia con tus anotaciones: <nombre>. El original no cambia.»
+- **Colores (P2):** cada uno se distingue por luminancia de los demás y de los de la búsqueda (#FFE896 y #FFAE3D), y se ve con las páginas invertidas. El test, con sus umbrales, en `tasks.md`.
 
 ## Interfaz nueva (constitución §4)
 La barra no cambia: ningún botón fijo nuevo.
@@ -123,7 +144,7 @@ La barra no cambia: ningún botón fijo nuevo.
 | Indicador de cambios sin guardar | En la pestaña, con cambios sin guardar | Constitución §3: hay que saber que algo no está en el fichero. |
 | Diálogo de cambios sin guardar | Al cerrar con cambios | F-11. |
 | Avisos de guardado: error, fichero cambiado fuera, copia descargada | Al guardar, si pasa | Constitución §3: nunca un guardado que falla o que no escribe donde se cree sin decirlo. |
-| Menú: Guardar (Ctrl+S), Guardar como… (Ctrl+Shift+S) y Añadir nota | Dentro del menú | No se usan en casi todas las sesiones como para un botón fijo. Van con su atajo. |
+| Menú: Guardar (Ctrl+S) y Guardar como… (Ctrl+Shift+S); Añadir nota, Deshacer (Ctrl+Z) y Rehacer (Ctrl+Y) | Dentro del menú | No se usan en casi todas las sesiones como para un botón fijo. Van con su atajo. |
 
 ## Criterios de aceptación
 
@@ -136,9 +157,9 @@ La barra no cambia: ningún botón fijo nuevo.
 - Lo que depende de la plataforma (guardar, sus fallos, cerrar con cambios, caída del Worker) se ejerce también en la app de escritorio de Windows, por CDP como `tools/desktop-checks.mjs`, o a mano donde se indica.
 - Fixtures nuevos, generados por `tools/generate-fixtures.mjs`. Nunca se modifican: los tests trabajan sobre copias en un temporal.
   - **Uno con anotaciones de otro lector** (los tres tipos y una nota). Se generan con pdf-lib, que ya es dependencia de desarrollo, con su `/AP`.
-  - **Uno firmado.** Propuesta:
+  - **Uno firmado:**
     - una página de texto, firmada con un certificado de prueba autofirmado (RSA 2.048, SHA-256, `adbe.pkcs7.detached`), sin restricciones de cambios (`DocMDP`);
-    - la firma la hace el script con `node-forge`, como dependencia solo de desarrollo. Su licencia es `BSD-3-Clause OR GPL-2.0`; se toma BSD-3-Clause, admitida por ADR-005, y el script de licencias evalúa el `OR` (ADR-006);
+    - la firma la hace el script con `node-forge`, como dependencia solo de desarrollo. Su licencia es `BSD-3-Clause OR GPL-2.0`; se toma BSD-3-Clause, admitida por ADR-005 (el `OR`, según ADR-006). El script de licencias solo lista las dependencias de producción, así que esta se comprueba a mano al instalarla y va en el reporte;
     - la clave y el certificado de prueba («Pdefinitive, solo pruebas») se generan una vez y se versionan en `fixtures/`; la fecha de firma es fija, para que el PDF salga igual en cada generación;
     - el fixture y su certificado son obra del proyecto, con su licencia (MIT);
     - la validez se comprueba con un verificador de desarrollo: el `ByteRange` cubre la revisión firmada, su resumen coincide con el firmado y la firma CMS verifica con el certificado. Va con `node-forge` y `node:crypto`, sin otra dependencia.
@@ -156,6 +177,8 @@ La barra no cambia: ningún botón fijo nuevo.
 - **CA3 (F-09, F-10, colores):**
   - Cada color fijo da su `/C` exacto.
   - Cambiar el color de una anotación existente cambia su `/C` y su aspecto en la página.
+  - Al empezar, el color elegido es el amarillo. El que se elige vale para la siguiente marca, sea cual sea, y sigue elegido tras recargar.
+  - Los cinco colores pasan el test de contraste de `tasks.md`, sobre los mismos valores que usa la app.
 - **CA4 (F-10, nota de un resaltado):**
   - «Nota» en la pastilla de selección crea el resaltado con el texto escrito en su `/Contents`.
   - La nota se edita y se guarda el texto nuevo.
@@ -206,7 +229,9 @@ La barra no cambia: ningún botón fijo nuevo.
 - **CA13 (constitución §3, fallos en la web):** en Chromium, con OPFS:
   - Si `createWritable` o la escritura fallan (permiso denegado, cuota agotada, simulados en el test), el fichero queda como estaba, sale el aviso y se ofrece descargar una copia.
   - Si el fichero cambió desde que se abrió (otro tamaño o fecha en `getFile()`), Guardar avisa y no escribe.
-- **CA14 (F-11, PDF con contraseña):** anotar y guardar el fixture con contraseña. Al reabrirlo, la app pide la misma contraseña y muestra la anotación, y pdf.js la lee con esa contraseña.
+- **CA14 (F-11, PDF con contraseña):**
+  - Anotar y guardar el fixture con contraseña. Al reabrirlo, la app pide la misma contraseña y muestra la anotación, y pdf.js la lee con esa contraseña.
+  - Si el cifrado no se puede conservar (simulado con el gancho de pruebas), la app no escribe nada y lo dice: el fichero queda con el mismo hash y no aparece ninguna copia descifrada.
 - **CA15 (F-11, cambios sin guardar):**
   - Indicador: aparece con el primer cambio, desaparece al guardar y vuelve con el siguiente.
   - Cerrar una pestaña con cambios saca el diálogo:
@@ -241,6 +266,10 @@ La barra no cambia: ningún botón fijo nuevo.
 
   En la app de escritorio, el mismo recorrido por CDP, guardando en la misma ruta. Una vez en Linux (WSLg, WebKitGTK), con `tools/linux-check.mjs`: anotar con las herramientas, guardar y reabrir.
 - **CA21 (suite):** `pnpm test` completo sigue por debajo de 10 min (constitución §7), y la CI sigue en verde.
+- **CA22 (P1, deshacer y rehacer):**
+  - Se deshacen y se rehacen crear, cambiar de color, editar una nota y borrar, con los atajos y desde el menú. Lo deshecho se ve en la página y en la vista Anotaciones.
+  - En el editor de nota, Ctrl+Z deshace lo escrito en el campo y no toca las anotaciones.
+  - Tras guardar no queda nada que deshacer.
 
 ## Fuera de alcance
 - Guardado automático: nada se escribe sin Guardar (constitución §3).
@@ -252,26 +281,9 @@ La barra no cambia: ningún botón fijo nuevo.
 - Otros tipos de anotación (`FreeText`, `Ink`, formas, sellos), y editar los que ya traiga el PDF.
 - Notas con formato (texto enriquecido) o respuestas a notas.
 - Guardado completo u «optimizar» el fichero.
-- Deshacer y rehacer, mientras no se decida P1.
-- Recientes de la web sin diálogo, mientras no se decida P3.
+- Deshacer lo ya guardado: guardar vacía el historial (P1).
+- Recientes de la web sin diálogo: no se guardan handles (P3).
 - D-03 (antes de H5).
 
 ## Preguntas abiertas
-- **P1 — Deshacer y rehacer.** No está en el brief, y hoy queda fuera de alcance.
-  - **Coste estimado: bajo-medio.**
-    - La lista de cambios de la sesión ya hace falta para D-02 y para CA17, así que hace casi de historial.
-    - Deshacer aplica la operación inversa al documento que se ve: borrar lo creado, volver a crear lo borrado con el mismo `/NM` y propiedades, o restaurar el color o el texto. Rehacer vuelve a aplicarla.
-    - Hace falta: dos atajos (Ctrl+Z y Ctrl+Y o Ctrl+Shift+Z, que en un campo de texto deben seguir siendo los del campo), dos entradas de menú y el caso de deshacer algo ya guardado, que pasa a ser un cambio del siguiente anexo.
-    - En tareas: una de implementación y dos tests de extremo a extremo (crear, deshacer y rehacer; borrar, deshacer y guardar), sin tocar el motor.
-  - Sin deshacer, un borrado por error solo se recupera cerrando sin guardar.
-- **P2 — Los colores exactos.** Cuántos (propuesta: cuatro o cinco) y cuáles; el color y la opacidad del resaltado, y el color de subrayado y tachado. Tienen que distinguirse por luminosidad entre sí y de la búsqueda (#FFE896 y #FFAE3D), y verse sobre fondo blanco y con las páginas invertidas.
-- **P3 — Handles de File System Access** (P4 de H1, pospuesta a H2). Las opciones:
-  - no guardar ninguno: el reciente de la web sigue abriendo el diálogo, y Guardar funciona con el handle de la sesión;
-  - guardarlos en IndexedDB: un reciente se reabre sin diálogo tras conceder el permiso, solo en Chromium. Son datos propios nuevos, y ADR-004 solo admite tres; haría falta cambiarla.
-- **P4 — Qué partes de ADR-003 se confirman en H2.** Sobre la app que corre se pueden confirmar:
-  - las anotaciones de marcado y notas con apariencia generada;
-  - el guardado incremental;
-  - la escritura atómica con comprobación;
-  - File System Access o descarga en la web.
-
-  Formularios y firma visual (aplanado del `Stamp`) son de H3, y el guardado completo al organizar páginas, de H4. Falta decidir si ADR-003 pasa a ACEPTADA con esas partes pendientes anotadas, o si se divide.
+Ninguna: P1 a P4 las resolvió el mantenedor el 2026-12-10 (ver la cabecera).

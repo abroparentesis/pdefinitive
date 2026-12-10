@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-10 — H2: spec 002 aprobada y sus tareas
+
+**Hecho.**
+- `specs/002-anotar/spec.md`, APROBADA. Recoge lo que decidió el mantenedor:
+  - P1: deshacer y rehacer, con el nuevo CA22;
+  - P2: cinco colores fijos. Verde, azul y rosa se ajustaron, porque con los primeros azul y rosa tenían la misma luminancia;
+  - P3: no se guarda ningún handle;
+  - P4: ADR-003 no se divide y pasa a ACEPTADA al cerrar H3;
+  - la maqueta, en «Aspecto», y en CA14, ninguna copia descifrada.
+- `specs/002-anotar/tasks.md`: cuatro tramos, de T-01 a T-29.
+  - Atajos: H, U, X, N, Mayús+N, 1 a 5 y Supr.
+  - `node-forge` prevista como dependencia de desarrollo (BSD-3-Clause); no se ha instalado.
+
+Sin código.
+
+**Probado.** `pnpm test:rapido`.
+
+**Abierto.** El tramo 1 de `tasks.md`.
+
 ## 2026-12-10 — H2: borrador de la spec 002 (anotar y guardar)
 
 **Hecho.** `specs/002-anotar/spec.md`, en BORRADOR:
