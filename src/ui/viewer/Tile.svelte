@@ -11,6 +11,7 @@
     rotation,
     dpr,
     invert = false,
+    revision = 0,
   }: {
     engine: Engine;
     id: DocumentId;
@@ -23,16 +24,21 @@
     dpr: number;
     /** Modo noche (F-08): la página la monta de nuevo si cambia. */
     invert?: boolean;
+    /** Cambios de anotaciones de la página (spec 002): se pinta de nuevo, sin quitar la anterior
+     *  mientras llega la nueva. */
+    revision?: number;
   } = $props();
 
   let canvasEl: HTMLCanvasElement | undefined;
   let painted = $state(false);
 
   // Cada tesela se pinta una vez: si cambia la escala o el giro, la página la monta de nuevo con
-  // otra clave. El lienzo no ocupa memoria hasta que llegan sus píxeles.
+  // otra clave. El lienzo no ocupa memoria hasta que llegan sus píxeles. Si cambia una anotación de
+  // la página, se pinta otra vez en el mismo lienzo.
   $effect(() => {
     const canvas = canvasEl;
     if (!canvas) return;
+    void revision;
     const controller = new AbortController();
     const { x, y, width, height } = tile;
     engine
@@ -64,9 +70,14 @@
           // Sin tesela se sigue viendo la base ampliada.
         },
       );
+    return () => controller.abort();
+  });
+
+  // Al desmontar, suelta ya los píxeles, sin esperar al recolector.
+  $effect(() => {
+    const canvas = canvasEl;
+    if (!canvas) return;
     return () => {
-      controller.abort();
-      // Suelta ya los píxeles, sin esperar al recolector.
       canvas.width = 0;
       canvas.height = 0;
     };

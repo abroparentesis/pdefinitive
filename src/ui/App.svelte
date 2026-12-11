@@ -2,9 +2,11 @@
   import { onMount, tick } from 'svelte';
   import {
     EngineError,
+    type AnnotationEntry,
     type DocumentId,
     type Engine,
     type LinkTarget,
+    type MarkSubtype,
     type OutlineItem,
     type Rotation,
     type Size,
@@ -14,12 +16,15 @@
     documentIdentity,
     restoreFor,
     sameDocumentElsewhere,
+    MARK_COLOR_NAMES,
+    type MarkColor,
     type Settings,
     type ThemeSetting,
     type Zoom,
   } from '../platform/appdata';
   import { externalUrl } from '../platform/external';
   import { ReadError, type OpenedFile, type Platform, type RecentFile } from '../platform/platform';
+  import { TabAnnotations, type MarkRange } from './annotations/state.svelte';
   import EmptyScreen from './EmptyScreen.svelte';
   import GoToDialog from './GoToDialog.svelte';
   import { i18n, t, type Values } from './i18n/i18n.svelte';
@@ -32,7 +37,7 @@
   import SearchBox from './search/SearchBox.svelte';
   import { stepMatch } from './search/search';
   import { TabSearch } from './search/state.svelte';
-  import { isMac, keyLabel, matchShortcut } from './shortcuts';
+  import { MARK_ACTIONS, isMac, keyLabel, matchShortcut, type Where } from './shortcuts';
   import {
     EMPTY_TABS,
     activateTab,
@@ -44,6 +49,7 @@
     type Tabs,
   } from './tabs';
   import { applyTheme } from './theme/apply';
+  import { MARK_COLORS, rgbOf } from './theme/tokens';
   import { nextRotation } from './viewer/rotation';
   import Viewer from './viewer/Viewer.svelte';
   import { DEFAULT_ZOOM } from './viewer/zoom';
@@ -71,6 +77,8 @@
     view: { zoom: Zoom; rotation: Rotation };
     /** Su búsqueda (F-04, F-06). */
     search: TabSearch;
+    /** Sus anotaciones: cambios, deshacer, la seleccionada y la vista Anotaciones (spec 002, P1). */
+    annotations: TabAnnotations;
     /** Para reabrirlo si cae el motor (F-06): releerlo con su adaptador y, si la tenía, su contraseña. */
     file: OpenedFile;
     password?: string;
@@ -142,6 +150,17 @@
   const nightKeys = $derived({
     theme: keyLabel('toggleTheme', platform.kind, i18n.locale, { mac }),
     invert: keyLabel('invertPages', platform.kind, i18n.locale, { mac }),
+  });
+  const editKeys = $derived({
+    undo: keyLabel('undo', platform.kind, i18n.locale, { mac }),
+    redo: keyLabel('redo', platform.kind, i18n.locale, { mac }),
+  });
+  const markKeys = $derived({
+    highlight: keyLabel('highlight', platform.kind, i18n.locale, { mac }),
+    underline: keyLabel('underline', platform.kind, i18n.locale, { mac }),
+    strikeOut: keyLabel('strikeOut', platform.kind, i18n.locale, { mac }),
+    colors: MARK_ACTIONS.map((a) => keyLabel(a, platform.kind, i18n.locale, { mac })),
+    deleteAnnotation: keyLabel('deleteAnnotation', platform.kind, i18n.locale, { mac }),
   });
 
   $effect(() => {
@@ -243,6 +262,7 @@
       place: position && { page: position.page, offset: position.offset },
       view,
       search: new TabSearch(),
+      annotations: new TabAnnotations(engine, docId, sizes.length),
       file,
       password,
       status: 'open',
@@ -373,6 +393,7 @@
     saver.flush();
     tabs = closeTab(tabs, uid);
     tab.search.stop();
+    tab.annotations.stopList();
     if (tab.status === 'open') engine.close(tab.docId).catch(() => {});
     void lastSave.then(refreshRecents);
   }
@@ -523,7 +544,10 @@
     inFlight.clear();
     opening = [];
     const lost = tabs.list.filter((t) => t.status === 'open');
-    for (const tab of lost) tab.search.stop();
+    for (const tab of lost) {
+      tab.search.stop();
+      tab.annotations.stopList();
+    }
     tabs = {
       ...tabs,
       list: tabs.list.map((t) =>
@@ -540,6 +564,9 @@
           continue;
         }
         replaceTab(tab.uid, { docId: id, status: 'open' });
+        // Hasta T-23 los cambios de la sesión no se aplican otra vez al documento reabierto: su
+        // historial empieza de cero, para no deshacer lo que el documento nuevo no tiene.
+        tab.annotations.reopened(id);
         // La búsqueda que se cortó sigue desde donde estaba la pestaña.
         const s = tab.search;
         if (s.query.trim() !== '' && !s.done) {
@@ -554,14 +581,94 @@
     }
   }
 
+  // --- Anotaciones (spec 002, tramo 1) ---
+
+  const markRgb = (name: MarkColor) => rgbOf(MARK_COLORS[name]);
+
+  /** Un cambio de anotaciones: si el motor lo rechaza, se avisa y la página sigue como estaba. */
+  function annotate(work: Promise<unknown>): void {
+    work.catch(() => (notice = { key: 'error.annotate' }));
+  }
+
+  /** Resaltar, Subrayar o Tachar lo seleccionado, con el color elegido (F-09). */
+  function markText(tab: Tab, subtype: MarkSubtype, ranges: MarkRange[]): void {
+    annotate(tab.annotations.mark(subtype, ranges, markRgb(settings.markColor)));
+  }
+
+  /** El color de la siguiente marca, guardado en los ajustes (CA3). */
+  function setMarkColor(name: MarkColor): void {
+    if (name !== settings.markColor) saveSettings({ ...settings, markColor: name });
+  }
+
+  /** Una entrada de la vista Anotaciones: la anotación a la vista y seleccionada. El foco se queda en
+   *  la lista (tasks.md, «Vista Anotaciones»). */
+  function showEntry(tab: Tab, entry: AnnotationEntry): void {
+    tab.annotations.select({ page: entry.page, key: entry.key, subtype: entry.subtype, color: entry.color });
+    viewer?.revealPoint(entry.page, entry.top, entry.left);
+  }
+
+  /** Deshacer o rehacer el último paso de la pestaña activa, con su página a la vista (P1). */
+  async function undoRedo(direction: 'undo' | 'redo'): Promise<void> {
+    const tab = active;
+    if (!tab || tab.status !== 'open') return;
+    try {
+      const page = await (direction === 'undo' ? tab.annotations.undo() : tab.annotations.redo());
+      if (page !== null && active?.uid === tab.uid) viewer?.revealPage(page);
+    } catch {
+      notice = { key: 'error.annotate' };
+    }
+  }
+
+  /** 1 a 5: con texto seleccionado, el color de la siguiente marca; con una anotación seleccionada,
+   *  el suyo. */
+  function pickColor(tab: Tab, name: MarkColor, textSelected: boolean): void {
+    if (textSelected || !tab.annotations.selected) setMarkColor(name);
+    else annotate(tab.annotations.setColor(markRgb(name)));
+  }
+
+  /** Un clic fuera del documento, de sus pastillas y de la vista Anotaciones deselecciona la
+   *  anotación (F-10). Los de dentro del documento los resuelve el visor. */
+  function onWindowPointerDown(event: PointerEvent): void {
+    const target = event.target instanceof Element ? event.target : null;
+    if (!active?.annotations.selected || !target) return;
+    if (target.closest('.viewer, .pill-bar, [data-annotation-list], .menu-root')) return;
+    active.annotations.select(null);
+  }
+
   // --- Teclado (tabla de atajos, T-09) ---
+
+  /** Dónde está el foco, para los ámbitos de la tabla de atajos. */
+  function whereOf(target: Element | null): Where {
+    if (target?.matches('input, textarea, [contenteditable]:not([contenteditable="false"])'))
+      return target.closest('[role="search"]') ? 'search' : 'field';
+    if (target?.closest('.viewer')) return 'reader';
+    if (target?.closest('[data-annotation-list]')) return 'annotations';
+    return 'app';
+  }
 
   function onKeyDown(event: KeyboardEvent) {
     // Con un diálogo modal, ningún atajo de la app.
     if (passwordFor || goToOpen || pendingLink || event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
-    const where = target?.closest('.viewer') ? 'reader' : 'app';
-    switch (matchShortcut(event, platform.kind, where, { mac })) {
+    const where = whereOf(target);
+    const tab = active?.status === 'open' ? active : null;
+    // Esc deselecciona la anotación (F-10); en un campo, el campo manda.
+    if (event.key === 'Escape' && tab?.annotations.selected && where !== 'search' && where !== 'field') {
+      event.preventDefault();
+      tab.annotations.select(null);
+      return;
+    }
+    const textSelected = tab !== null && (viewer?.hasTextSelection() ?? false);
+    const state = { text: textSelected, annotation: tab?.annotations.selected != null };
+    const action = matchShortcut(event, platform.kind, where, { mac, state });
+    const color = MARK_ACTIONS.findIndex((a) => a === action);
+    if (color >= 0) {
+      if (!tab) return;
+      event.preventDefault();
+      pickColor(tab, MARK_COLOR_NAMES[color], textSelected);
+      return;
+    }
+    switch (action) {
       case 'open':
         event.preventDefault();
         openDialog();
@@ -624,6 +731,33 @@
         event.preventDefault();
         toggleInvert();
         break;
+      // Guardar llega en el tramo 3; mientras, Ctrl+S no abre el «Guardar página» del navegador.
+      case 'save':
+      case 'saveAs':
+        event.preventDefault();
+        break;
+      case 'undo':
+        event.preventDefault();
+        void undoRedo('undo');
+        break;
+      case 'redo':
+        event.preventDefault();
+        void undoRedo('redo');
+        break;
+      case 'highlight':
+        if (viewer?.markSelection('Highlight')) event.preventDefault();
+        break;
+      case 'underline':
+        if (viewer?.markSelection('Underline')) event.preventDefault();
+        break;
+      case 'strikeOut':
+        if (viewer?.markSelection('StrikeOut')) event.preventDefault();
+        break;
+      case 'deleteAnnotation':
+        if (!tab) break;
+        event.preventDefault();
+        annotate(tab.annotations.remove());
+        break;
     }
   }
 
@@ -651,6 +785,7 @@
     const onPageHide = () => void flushPosition();
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('pagehide', onPageHide);
+    window.addEventListener('pointerdown', onWindowPointerDown, true);
     const stopPageZoom = platform.kind === 'desktop' ? blockPageZoom() : () => {};
 
     platform.readSettings().then(
@@ -689,6 +824,21 @@
             const s = active?.search;
             return s ? { query: s.query, count: s.matches.length, current: s.current, done: s.done } : null;
           },
+          // Spec 002: la anotación seleccionada, la vista Anotaciones, el historial y los cambios netos.
+          annotations: () => {
+            const a = active?.annotations;
+            if (!a) return null;
+            return {
+              selected: $state.snapshot(a.selected),
+              entries: $state.snapshot(a.entries),
+              listDone: a.baseDone,
+            };
+          },
+          history: () => {
+            const a = active?.annotations;
+            return a ? { undo: a.done.length, redo: a.undone.length } : null;
+          },
+          dirty: () => active?.annotations.dirty ?? false,
           // CA21: una petición lenta sobre ese documento y la caída del Worker por el camino de una real.
           killWorker: (docId: DocumentId, afterMs = 300) =>
             engine.crashForTest(docId, afterMs).catch(() => {}),
@@ -705,6 +855,7 @@
       stopTheme();
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pointerdown', onWindowPointerDown, true);
       stopPageZoom();
     };
   });
@@ -793,6 +944,11 @@
       ontheme={setTheme}
       oninvert={toggleInvert}
       canClose={active !== null}
+      {editKeys}
+      canUndo={active?.status === 'open' && active.annotations.canUndo}
+      canRedo={active?.status === 'open' && active.annotations.canRedo}
+      onundo={() => void undoRedo('undo')}
+      onredo={() => void undoRedo('redo')}
       onshow={refreshRecents}
       onopen={openDialog}
       onrecent={openRecent}
@@ -834,8 +990,10 @@
           invert={settings.invertPages}
           current={currentPage}
           bind:view={panelView}
+          annotations={tab.annotations}
           onpage={(index) => viewer?.goToPage(index)}
           onbookmark={onBookmark}
+          onannotation={(entry) => showEntry(tab, entry)}
         />
       {/if}
       {#key tab.uid}
@@ -857,6 +1015,15 @@
           onzoom={(zoom) => setZoom(tab, zoom)}
           onpage={(index) => (currentPage = index)}
           onlink={onLink}
+          revisionOf={(index) => tab.annotations.revision(index)}
+          selectedAnnotation={tab.annotations.selected}
+          markColor={settings.markColor}
+          {markKeys}
+          onmark={(subtype, ranges) => markText(tab, subtype, ranges)}
+          onmarkcolor={setMarkColor}
+          onselectannotation={(annotation) => tab.annotations.select(annotation)}
+          onannotationcolor={(name) => annotate(tab.annotations.setColor(markRgb(name)))}
+          ondeleteannotation={() => annotate(tab.annotations.remove())}
         />
       {/key}
     {:else}

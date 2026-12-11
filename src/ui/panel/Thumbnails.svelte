@@ -11,6 +11,7 @@
     rotation,
     invert = false,
     current,
+    revisionOf = () => 0,
     onselect,
   }: {
     engine: Engine;
@@ -20,6 +21,8 @@
     invert?: boolean;
     /** Página actual del área de lectura (desde 0): su miniatura va marcada. */
     current: number;
+    /** Cambios de anotaciones de cada página (spec 002). */
+    revisionOf?: (index: number) => number;
     onselect: (index: number) => void;
   } = $props();
 
@@ -63,6 +66,7 @@
         height={layout.heights[index]}
         {dpr}
         current={index === current}
+        revision={revisionOf(index)}
         {onselect}
       />
     {/each}

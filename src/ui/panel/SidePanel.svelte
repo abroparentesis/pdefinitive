@@ -1,10 +1,12 @@
 <script module lang="ts">
-  export type PanelView = 'thumbnails' | 'outline';
+  export type PanelView = 'thumbnails' | 'outline' | 'annotations';
 </script>
 
 <script lang="ts">
-  import type { DocumentId, Engine, OutlineItem, Rotation, Size } from '../../engine/engine';
+  import type { AnnotationEntry, DocumentId, Engine, OutlineItem, Rotation, Size } from '../../engine/engine';
+  import type { TabAnnotations } from '../annotations/state.svelte';
   import { t } from '../i18n/i18n.svelte';
+  import AnnotationList from './AnnotationList.svelte';
   import Outline from './Outline.svelte';
   import Thumbnails from './Thumbnails.svelte';
 
@@ -16,8 +18,10 @@
     invert = false,
     current,
     view = $bindable(),
+    annotations,
     onpage,
     onbookmark,
+    onannotation,
   }: {
     engine: Engine;
     id: DocumentId;
@@ -28,12 +32,16 @@
     current: number;
     /** Vista del panel: la de la app, no la de cada documento (spec, F-03). */
     view: PanelView;
+    /** Las anotaciones de la pestaña (spec 002): la vista Anotaciones y lo que repintan. */
+    annotations: TabAnnotations;
     onpage: (index: number) => void;
     onbookmark: (item: OutlineItem) => void;
+    onannotation: (entry: AnnotationEntry) => void;
   } = $props();
 </script>
 
-<!-- Panel lateral (spec, «Aspecto»): unos 232 px, con el conmutador Miniaturas | Índice arriba. -->
+<!-- Panel lateral (spec, «Aspecto»): unos 232 px, con el conmutador Miniaturas | Índice | Anotaciones
+     arriba (spec 002). -->
 <aside class="panel" aria-label={t('panel.label')}>
   <div class="switch" role="radiogroup" aria-label={t('panel.view')}>
     <label class:checked={view === 'thumbnails'}>
@@ -44,11 +52,29 @@
       <input type="radio" name="panel-view" value="outline" bind:group={view} />
       <span>{t('panel.outline')}</span>
     </label>
+    <label class:checked={view === 'annotations'}>
+      <input type="radio" name="panel-view" value="annotations" bind:group={view} />
+      <span>{t('panel.annotations')}</span>
+    </label>
   </div>
   {#if view === 'thumbnails'}
-    <Thumbnails {engine} {id} {sizes} {rotation} {invert} {current} onselect={onpage} />
-  {:else}
+    <Thumbnails
+      {engine}
+      {id}
+      {sizes}
+      {rotation}
+      {invert}
+      {current}
+      revisionOf={(index) => annotations.revision(index)}
+      onselect={onpage}
+    />
+  {:else if view === 'outline'}
     <Outline {engine} {id} onselect={onbookmark} />
+  {:else}
+    <!-- Una lista por pestaña: su lectura por tramos y su desplazamiento son de su documento. -->
+    {#key annotations}
+      <AnnotationList {annotations} onselect={onannotation} />
+    {/key}
   {/if}
 </aside>
 
@@ -71,10 +97,13 @@
     border-radius: 6px;
     background: var(--reading);
   }
+  /* Tres vistas en 232 px: cada una toma lo que pide su texto y el resto se reparte. */
   .switch label {
     position: relative;
-    flex: 1;
-    padding: 0.25rem 0;
+    flex: 1 1 auto;
+    padding: 0.25rem 0.25rem;
+    font-size: 12px;
+    white-space: nowrap;
     border-radius: 4px;
     color: var(--text-secondary);
     text-align: center;

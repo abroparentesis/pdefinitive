@@ -232,6 +232,40 @@ describe('engine client', () => {
     expect(workers[0].received).toContainEqual({ type: 'cancel', num: requests[0].num });
   });
 
+  test('annotation operations reach the Worker as such; aborting a chunk of the list cancels it (spec 002)', async () => {
+    const { engine, workers } = setup();
+    workers[0].respond({ type: 'ready' });
+    const controller = new AbortController();
+    const listing = engine.annotationList(1, 25, 50, controller.signal);
+    const color = { r: 255, g: 212, b: 0 };
+    void engine.createAnnotation(1, 2, {
+      subtype: 'Underline',
+      name: 'pdefinitive-x',
+      color,
+      chars: { start: 4, count: 9 },
+    });
+    void engine.updateAnnotation(1, 2, 'nm:pdefinitive-x', color);
+    void engine.setAnnotationHidden(1, 2, 'obj:12', true);
+    await tick();
+    const requests = workers[0].requests();
+    expect(requests.map((q) => [q.op, q.args])).toEqual([
+      ['annotationList', { id: 1, from: 25, to: 50 }],
+      [
+        'createAnnotation',
+        {
+          id: 1,
+          page: 2,
+          mark: { subtype: 'Underline', name: 'pdefinitive-x', color, chars: { start: 4, count: 9 } },
+        },
+      ],
+      ['updateAnnotation', { id: 1, page: 2, key: 'nm:pdefinitive-x', color }],
+      ['setAnnotationHidden', { id: 1, page: 2, key: 'obj:12', hidden: true }],
+    ]);
+    controller.abort();
+    expect(await codeOf(listing)).toBe('cancelled');
+    expect(workers[0].received).toContainEqual({ type: 'cancel', num: requests[0].num });
+  });
+
   test('stops restarting if the Worker never becomes ready', async () => {
     const { engine, workers } = setup();
     for (let i = 0; i < 10 && i < workers.length; i++) {

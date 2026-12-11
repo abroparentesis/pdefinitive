@@ -776,7 +776,8 @@ async function writePhase() {
     await cdp.send('Page.reload', {}, pageSession);
     await waitFor(`!window.__beforeReload && ${firstPainted}`);
     result.annotations_on_reopen = await evaluate(
-      `window.__harness.engine.annotations(window.__harness.docId(), 0)`,
+      // Solo el tipo: la spec 002 añadió identidad, color y cajas a cada anotación.
+      `window.__harness.engine.annotations(window.__harness.docId(), 0).then((list) => list.map((a) => a.subtype))`,
     );
 
     result.ca3_ok =
@@ -785,7 +786,7 @@ async function writePhase() {
       result.original_prefix_intact &&
       result.files_in_folder.length === 1 &&
       JSON.stringify(result.pdfjs) === JSON.stringify({ color: [255, 220, 0], rect: [72, 715, 330, 770] }) &&
-      JSON.stringify(result.annotations_on_reopen) === JSON.stringify([{ subtype: 'Highlight' }]);
+      JSON.stringify(result.annotations_on_reopen) === JSON.stringify(['Highlight']);
 
     // CA5: ningún origen que no sea local de Tauri. Que se vean el .wasm (Worker) y el IPC prueba
     // que la vigilancia cubre las dos cosas.

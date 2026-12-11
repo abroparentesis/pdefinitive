@@ -108,6 +108,22 @@ async function execute(c: Core, p: OpRequest): Promise<[unknown, Transferable[]]
       const a = p.args as Operations['annotations'][0];
       return [c.annotations(a.id, a.page), []];
     }
+    case 'createAnnotation': {
+      const a = p.args as Operations['createAnnotation'][0];
+      return [c.createAnnotation(a.id, a.page, a.mark), []];
+    }
+    case 'updateAnnotation': {
+      const a = p.args as Operations['updateAnnotation'][0];
+      return [c.updateAnnotation(a.id, a.page, a.key, a.color), []];
+    }
+    case 'annotationList': {
+      const a = p.args as Operations['annotationList'][0];
+      return [c.annotationList(a.id, a.from, a.to), []];
+    }
+    case 'setAnnotationHidden': {
+      const a = p.args as Operations['setAnnotationHidden'][0];
+      return [c.setAnnotationHidden(a.id, a.page, a.key, a.hidden), []];
+    }
     case 'save': {
       const a = p.args as Operations['save'][0];
       const bytes = c.save(a.id, a.incremental);

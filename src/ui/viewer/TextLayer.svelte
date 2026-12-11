@@ -50,8 +50,14 @@
   {#each runs as run, k (k)}
     {@const size = Math.max(1, (run.area.bottom - run.area.top) * h0)}
     {@const box = (run.area.right - run.area.left) * w0}
+    <!-- Caracteres de PDFium del trozo y su esquina en la página: la selección se traduce a ellos
+         para crear una marca (spec 002, F-09). -->
     <span
       data-run-page={index}
+      data-run-start={run.start}
+      data-run-count={run.count}
+      data-run-top={run.area.top}
+      data-run-left={run.area.left}
       data-newline={run.newline ? '' : undefined}
       style:left="{run.area.left * 100}%"
       style:top="{run.area.top * 100}%"

@@ -637,7 +637,8 @@ async function checks() {
           const reread = new Uint8Array(await window.__TAURI_INTERNALS__.invoke('read_file', { path }));
           const rereadBytes = reread.length; // open() se lleva el búfer al Worker
           const reopened = await engine.open(reread);
-          const annotations = await engine.annotations(reopened.id, 0);
+          // Solo el tipo: la spec 002 añadió identidad, color y cajas a cada anotación.
+          const annotations = (await engine.annotations(reopened.id, 0)).map((a) => a.subtype);
           await engine.close(reopened.id);
           return { ok, saved: bytes.length, reread: rereadBytes, annotations };
         }, p2);
@@ -649,7 +650,7 @@ async function checks() {
           `en disco: ${JSON.stringify(good)}`,
         );
         assert(
-          JSON.stringify(good.annotations) === JSON.stringify([{ subtype: 'Highlight' }]),
+          JSON.stringify(good.annotations) === JSON.stringify(['Highlight']),
           `al reabrir: ${JSON.stringify(good.annotations)}`,
         );
         const temps = readdirSync(work).filter((n) => n.endsWith('.tmp'));

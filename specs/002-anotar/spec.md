@@ -54,6 +54,7 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
   - borrar un resaltado borra también su nota y su `Popup`;
   - borrar la nota de un resaltado deja el resaltado;
   - borrar una nota suelta la quita de la página.
+- **Sin autor:** las anotaciones que crea la app no llevan `/T`. La app no escribe en el PDF el nombre de usuario del sistema ni ningún otro (constitución §1).
 - Las anotaciones de estos tipos que ya traía el PDF se editan y se borran igual. Al cambiar el color o el texto de una, su apariencia se genera de nuevo.
 - Las de otros tipos (`FreeText`, `Ink`, `Stamp`, enlaces, campos de formulario…) se siguen viendo, pero no se seleccionan, no se editan y no salen en la vista Anotaciones.
 
@@ -86,7 +87,7 @@ A primera vista no cambia nada: las herramientas aparecen con la selección o co
   - Guardar como usa el diálogo del sistema.
 - **Web** (ADR-003):
   - Con File System Access (Chromium): abrir usa su selector y soltar obtiene el handle del fichero, para poder escribir en él. Guardar pide permiso de escritura la primera vez y escribe con `createWritable`, que escribe aparte y sustituye el fichero al cerrar. Guardar como usa `showSaveFilePicker`.
-  - Sin esa API (Firefox, Safari), abrir sigue como en H1, y Guardar y Guardar como descargan una copia con el nombre del documento. La app dice que se ha descargado una copia y no ha cambiado el original. Es una diferencia declarada (constitución §6).
+  - Sin esa API (Firefox, Safari), abrir sigue como en H1, y Guardar y Guardar como descargan una copia con el nombre del documento. La copia descargada cuenta como guardado: el indicador de cambios sin guardar desaparece. El aviso dice que se ha descargado una copia y que el original no cambia. Es una diferencia declarada (constitución §6).
   - No se guarda ningún handle (P3). ADR-004 no cambia: Guardar usa el handle de la sesión, y un reciente de la web sigue abriendo el diálogo, como en H1.
 - **D-02, guardar desde un documento abierto aparte:**
   - El guardado no sale del documento que se está viendo. Sale de otro documento del motor, abierto con los bytes del fichero tal como está guardado, al que se aplican los cambios de la sesión (crear, editar y borrar anotaciones). Ese documento se cierra al terminar.
@@ -160,7 +161,7 @@ La barra no cambia: ningún botón fijo nuevo.
   - **Uno firmado:**
     - una página de texto, firmada con un certificado de prueba autofirmado (RSA 2.048, SHA-256, `adbe.pkcs7.detached`), sin restricciones de cambios (`DocMDP`);
     - la firma la hace el script con `node-forge`, como dependencia solo de desarrollo. Su licencia es `BSD-3-Clause OR GPL-2.0`; se toma BSD-3-Clause, admitida por ADR-005 (el `OR`, según ADR-006). El script de licencias solo lista las dependencias de producción, así que esta se comprueba a mano al instalarla y va en el reporte;
-    - la clave y el certificado de prueba («Pdefinitive, solo pruebas») se generan una vez y se versionan en `fixtures/`; la fecha de firma es fija, para que el PDF salga igual en cada generación;
+    - la clave privada de prueba no se versiona: el script la genera en memoria con una semilla fija (o, si eso no fuera determinista, se usa una vez y se descarta). En `fixtures/` van solo el certificado de prueba («Pdefinitive, solo pruebas») y el PDF firmado; la fecha de firma es fija, para que el PDF salga igual en cada generación;
     - el fixture y su certificado son obra del proyecto, con su licencia (MIT);
     - la validez se comprueba con un verificador de desarrollo: el `ByteRange` cubre la revisión firmada, su resumen coincide con el firmado y la firma CMS verifica con el certificado. Va con `node-forge` y `node:crypto`, sin otra dependencia.
 - El PDF de 1.000 páginas se usa donde se dice; esos criterios se saltan sin `corpus/`.
@@ -184,10 +185,12 @@ La barra no cambia: ningún botón fijo nuevo.
   - La nota se edita y se guarda el texto nuevo.
   - Borrar la nota deja el resaltado. Borrar el resaltado quita también su nota y su `Popup`.
   - Supr sobre una anotación seleccionada la borra.
+  - pdf.js no encuentra `/T` en el resaltado ni en su `Popup`.
 - **CA5 (F-10, nota suelta):**
   - «Añadir nota» y un clic crean una anotación `Text` en ese punto (± 2 pt), con su icono a la vista.
   - Se edita y se borra.
   - Esc antes del clic no crea nada.
+  - pdf.js no encuentra `/T` en la nota ni en su `Popup`.
 - **CA6 (F-10, anotaciones de otro lector):** en el fixture con anotaciones de otro lector:
   - las cuatro salen en la vista Anotaciones;
   - cambiar el color de una y borrar otra queda así en lo guardado, y las demás no cambian.
@@ -270,6 +273,13 @@ La barra no cambia: ningún botón fijo nuevo.
   - Se deshacen y se rehacen crear, cambiar de color, editar una nota y borrar, con los atajos y desde el menú. Lo deshecho se ve en la página y en la vista Anotaciones.
   - En el editor de nota, Ctrl+Z deshace lo escrito en el campo y no toca las anotaciones.
   - Tras guardar no queda nada que deshacer.
+
+## Cambios posteriores a la aprobación
+Decididos por el arquitecto con el mantenedor el 2026-12-11, antes de implementar el tramo 1:
+- **F-10, CA4 y CA5:** las anotaciones que crea la app no llevan autor (`/T`), para no escribir dentro del PDF el nombre de usuario del sistema. CA4 y CA5 comprueban con pdf.js que lo creado no tiene `/T`.
+- **F-11:** en Firefox y Safari, la copia descargada cuenta como guardado (el indicador desaparece), y el aviso dice que el original no cambia.
+- **Fixture firmado:** la clave privada de prueba no se versiona. Se genera con una semilla fija en `generate-fixtures.mjs` o se usa una vez y se descarta; se versionan solo el certificado y el PDF firmado, y el fixture sigue siendo determinista (`tasks.md`, T-16).
+- **CA16:** la medida la lanza Claude Code al cerrar el tramo 4, con la GPU integrada (`tasks.md`, T-26).
 
 ## Fuera de alcance
 - Guardado automático: nada se escribe sin Guardar (constitución §3).

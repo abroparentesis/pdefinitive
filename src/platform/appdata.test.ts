@@ -27,10 +27,11 @@ const position = { page: 2, offset: 0.25, zoom: { mode: 'width' as const } };
 
 describe('settings v1', () => {
   test('valid data is kept', () => {
-    expect(parseSettings({ version: 1, theme: 'dark', invertPages: true })).toEqual({
+    expect(parseSettings({ version: 1, theme: 'dark', invertPages: true, markColor: 'pink' })).toEqual({
       version: 1,
       theme: 'dark',
       invertPages: true,
+      markColor: 'pink',
     });
   });
 
@@ -38,7 +39,12 @@ describe('settings v1', () => {
     for (const bad of [null, undefined, 'x', 42, [], {}, { version: 2, theme: 'dark' }, { version: '1' }]) {
       expect(parseSettings(bad), JSON.stringify(bad)).toEqual(DEFAULT_SETTINGS);
     }
-    expect(DEFAULT_SETTINGS).toEqual({ version: 1, theme: 'system', invertPages: false });
+    expect(DEFAULT_SETTINGS).toEqual({
+      version: 1,
+      theme: 'system',
+      invertPages: false,
+      markColor: 'yellow',
+    });
   });
 
   test('a wrong field falls back to its default, the rest is kept', () => {
@@ -46,7 +52,17 @@ describe('settings v1', () => {
       version: 1,
       theme: 'system',
       invertPages: true,
+      markColor: 'yellow',
     });
+  });
+
+  test('markColor (spec 002, P2): without it, or with an unknown value, yellow; the version stays 1', () => {
+    expect(parseSettings({ version: 1, theme: 'dark', invertPages: false }).markColor).toBe('yellow');
+    for (const bad of ['orange', '#FFD400', 3, null, true])
+      expect(parseSettings({ version: 1, markColor: bad }).markColor, String(bad)).toBe('yellow');
+    for (const color of ['yellow', 'green', 'blue', 'pink', 'red'])
+      expect(parseSettings({ version: 1, markColor: color }).markColor).toBe(color);
+    expect(DEFAULT_SETTINGS.version).toBe(1);
   });
 });
 

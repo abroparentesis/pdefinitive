@@ -2,15 +2,22 @@
   import { onMount, tick } from 'svelte';
   import {
     rotatedSize,
+    type Annotation,
     type DocumentId,
     type Engine,
     type LinkTarget,
+    type MarkSubtype,
     type Place as EnginePlace,
+    type Rgb,
     type Rotation,
     type SearchMatch,
     type Size,
   } from '../../engine/engine';
+  import { MARK_COLOR_NAMES, type MarkColor } from '../../platform/appdata';
+  import type { MarkRange, SelectedAnnotation } from '../annotations/state.svelte';
   import { t } from '../i18n/i18n.svelte';
+  import type { KeyLabel } from '../shortcuts';
+  import { MARK_COLORS, rgbOf } from '../theme/tokens';
   import { matchesByPage, type PageMatch } from '../search/search';
   import {
     REST_MS,
@@ -62,6 +69,15 @@
     onzoom,
     onpage,
     onlink,
+    revisionOf = () => 0,
+    selectedAnnotation = null,
+    markColor = 'yellow',
+    markKeys,
+    onmark,
+    onmarkcolor,
+    onselectannotation,
+    onannotationcolor,
+    ondeleteannotation,
   }: {
     engine: Engine;
     id: DocumentId;
@@ -88,6 +104,29 @@
     onpage?: (index: number) => void;
     /** Un enlace externo pulsado (los internos se siguen aquí). */
     onlink?: (target: LinkTarget) => void;
+    /** Cambios de anotaciones de cada página (spec 002): la página y sus teselas se pintan de nuevo. */
+    revisionOf?: (index: number) => number;
+    /** La anotación seleccionada (spec 002, F-10): su contorno y su pastilla. */
+    selectedAnnotation?: SelectedAnnotation | null;
+    /** Color de la siguiente marca (spec 002, F-09). */
+    markColor?: MarkColor;
+    /** Atajos de las pastillas, para sus textos de ayuda. */
+    markKeys?: {
+      highlight: KeyLabel;
+      underline: KeyLabel;
+      strikeOut: KeyLabel;
+      colors: readonly KeyLabel[];
+      deleteAnnotation: KeyLabel;
+    };
+    /** Resaltar, Subrayar o Tachar lo seleccionado: un rango por página. */
+    onmark?: (subtype: MarkSubtype, ranges: MarkRange[]) => void;
+    /** Un color de la pastilla de selección: el de la siguiente marca. */
+    onmarkcolor?: (color: MarkColor) => void;
+    /** Un clic sobre una anotación editable (o, con `null`, la selección de texto la deselecciona). */
+    onselectannotation?: (annotation: SelectedAnnotation | null) => void;
+    /** Un color de la pastilla de la anotación seleccionada. */
+    onannotationcolor?: (color: MarkColor) => void;
+    ondeleteannotation?: () => void;
   } = $props();
 
   let container: HTMLDivElement;
@@ -257,8 +296,16 @@
   // --- Selección y copia (F-05) ---
 
   let frame: HTMLDivElement;
-  /** La pastilla «Copiar», sobre la selección (spec, «Aspecto»), en px CSS desde la esquina del área. */
-  let copyPill = $state<{ left: number; top: number } | null>(null);
+  /** La pastilla de la selección (spec 002, «Aspecto»: Resaltar, Subrayar, Tachar | colores |
+   *  Copiar), sobre la selección, en px CSS desde la esquina del área. */
+  let selectionPill = $state<{ left: number; top: number } | null>(null);
+  /** La pastilla de la anotación seleccionada (colores | Borrar), sobre su contorno. */
+  let annotationPill = $state<{ left: number; top: number } | null>(null);
+  /** Media anchura de las pastillas, para que no se salgan del área. */
+  const PILL_HALF = 180;
+  /** Anotaciones editables de cada página montada, para seleccionarlas con un clic. No se pinta. */
+  // eslint-disable-next-line svelte/prefer-svelte-reactivity -- no es estado de la interfaz
+  const pageAnnotations = new Map<number, Annotation[]>();
 
   /** La selección de la capa de texto de este documento, o `null` si no hay. */
   function selectionRange(): Range | null {
@@ -286,21 +333,176 @@
     return joinPieces(pieces);
   }
 
-  function placeCopyPill() {
+  /** Lo seleccionado de cada página, en caracteres de PDFium (spec 002: una marca por página). */
+  function selectedRanges(range: Range): MarkRange[] {
+    // eslint-disable-next-line svelte/prefer-svelte-reactivity -- local, no es estado de la interfaz
+    const pages = new Map<number, MarkRange & { end: number; pieces: Piece[] }>();
+    for (const span of container.querySelectorAll<HTMLSpanElement>('[data-text-layer] > span')) {
+      const node = span.firstChild;
+      if (!node || !range.intersectsNode(node)) continue;
+      const text = node.textContent ?? '';
+      const from = range.startContainer === node ? range.startOffset : 0;
+      const to = range.endContainer === node ? range.endOffset : text.length;
+      const runStart = Number(span.dataset.runStart);
+      const runCount = Number(span.dataset.runCount);
+      if (to <= from || !Number.isFinite(runStart) || !Number.isFinite(runCount)) continue;
+      const start = runStart + Math.min(from, runCount);
+      const end = runStart + Math.min(to, runCount);
+      if (end <= start) continue;
+      const page = Number(span.dataset.runPage);
+      const piece = { page, newline: span.dataset.newline !== undefined, text: text.slice(from, to) };
+      const entry = pages.get(page);
+      if (entry) {
+        entry.start = Math.min(entry.start, start);
+        entry.end = Math.max(entry.end, end);
+        entry.pieces.push(piece);
+      } else {
+        const top = Number(span.dataset.runTop);
+        const left = Number(span.dataset.runLeft);
+        pages.set(page, { page, start, end, count: 0, text: '', top, left, pieces: [piece] });
+      }
+    }
+    return [...pages.values()].map(({ page, start, end, top, left, pieces }) => ({
+      page,
+      start,
+      count: end - start,
+      text: joinPieces(pieces),
+      top,
+      left,
+    }));
+  }
+
+  /** Hay texto seleccionado en el documento (las teclas H, U, X y los colores lo necesitan). */
+  export function hasTextSelection(): boolean {
+    const range = selectionRange();
+    return range !== null && selectedRanges(range).length > 0;
+  }
+
+  /** Resaltar, Subrayar o Tachar lo seleccionado (pastilla o H, U, X). La selección se recoge. */
+  export function markSelection(subtype: MarkSubtype): boolean {
+    const range = selectionRange();
+    const ranges = range ? selectedRanges(range) : [];
+    if (ranges.length === 0) return false;
+    onmark?.(subtype, ranges);
+    document.getSelection()?.removeAllRanges();
+    selectionPill = null;
+    return true;
+  }
+
+  function placeSelectionPill() {
     const range = selectionRange();
     if (!range || selectedText(range) === '') {
-      copyPill = null;
+      selectionPill = null;
       return;
     }
+    // Seleccionar texto deselecciona la anotación: las dos pastillas no se ven a la vez.
+    if (selectedAnnotation) onselectannotation?.(null);
     const bounds = range.getBoundingClientRect();
     const first = range.getClientRects()[0] ?? bounds;
     const area = frame.getBoundingClientRect();
-    const left = Math.min(area.width - 48, Math.max(48, bounds.left + bounds.width / 2 - area.left));
+    const half = Math.min(PILL_HALF, area.width / 2);
+    const left = Math.min(area.width - half, Math.max(half, bounds.left + bounds.width / 2 - area.left));
     // Encima de la primera línea; si no cabe, debajo de la última.
     const above = first.top - area.top - 40;
     const top = above >= 4 ? above : Math.min(area.height - 40, bounds.bottom - area.top + 8);
-    copyPill = { left, top };
+    selectionPill = { left, top };
   }
+
+  /** La pastilla de la anotación seleccionada, encima de su contorno (o debajo si no cabe). */
+  function placeAnnotationPill() {
+    const outline = selectedAnnotation
+      ? frame?.querySelector<HTMLElement>('[data-selected-annotation]')
+      : null;
+    if (!outline) {
+      annotationPill = null;
+      return;
+    }
+    const box = outline.getBoundingClientRect();
+    const area = frame.getBoundingClientRect();
+    if (box.bottom < area.top || box.top > area.bottom) {
+      annotationPill = null;
+      return;
+    }
+    const half = Math.min(PILL_HALF / 2, area.width / 2);
+    const left = Math.min(area.width - half, Math.max(half, box.left + box.width / 2 - area.left));
+    const above = box.top - area.top - 44;
+    const top = above >= 4 ? above : Math.min(area.height - 40, box.bottom - area.top + 8);
+    annotationPill = { left, top };
+  }
+
+  // La pastilla sigue a la anotación seleccionada: al seleccionarla, al pintarse su página o al
+  // cambiar la vista.
+  $effect(() => {
+    void selectedAnnotation;
+    void layout;
+    void revisionOf(selectedAnnotation?.page ?? -1);
+    void tick().then(placeAnnotationPill);
+  });
+
+  /** Un clic sobre una anotación editable la selecciona (spec 002, F-10); fuera de ellas, la
+   *  deselecciona. Arrastrar para seleccionar texto no es un clic: la selección no está vacía. Los
+   *  enlaces van primero. */
+  function onClick(event: MouseEvent) {
+    const selection = document.getSelection();
+    if (selection && !selection.isCollapsed) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target || target.closest('.link')) return;
+    const pageEl = target.closest<HTMLElement>('[data-page]');
+    if (!pageEl) {
+      if (selectedAnnotation) onselectannotation?.(null);
+      return;
+    }
+    const index = Number(pageEl.dataset.page) - 1;
+    const box = pageEl.getBoundingClientRect();
+    const fx = (event.clientX - box.left) / box.width;
+    const fy = (event.clientY - box.top) / box.height;
+    const list = pageAnnotations.get(index) ?? [];
+    // La de encima es la última de /Annots.
+    for (let k = list.length - 1; k >= 0; k--) {
+      const a = list[k];
+      const hit = a.areas.some((area) => {
+        const r = rotateArea(area, rotation);
+        return fx >= r.left && fx <= r.right && fy >= r.top && fy <= r.bottom;
+      });
+      if (hit && a.key) {
+        onselectannotation?.({ page: index, key: a.key, subtype: a.subtype, color: a.color });
+        return;
+      }
+    }
+    if (selectedAnnotation) onselectannotation?.(null);
+  }
+
+  function onPageAnnotations(index: number, list: Annotation[]) {
+    pageAnnotations.set(index, list);
+    if (selectedAnnotation?.page === index) void tick().then(placeAnnotationPill);
+  }
+
+  /** Lleva a la vista un punto de una página (la entrada de la vista Anotaciones), en fracciones de la
+   *  página mostrada sin girar, como una coincidencia de la búsqueda. */
+  export function revealPoint(page: number, top: number, left: number) {
+    const area = { left, top, right: Math.min(1, left + 0.02), bottom: Math.min(1, top + 0.02) };
+    showMatch({ page, areas: [area] });
+  }
+
+  /** Lleva a la vista una página si no se ve (deshacer y rehacer). */
+  export function revealPage(index: number) {
+    const shown = visible;
+    if (shown && index >= shown.first && index <= shown.last) return;
+    goToPage(index);
+  }
+
+  /** Nombre del color de la paleta de un `/C`, si es uno de los cinco. */
+  function colorName(color: Rgb | null): MarkColor | null {
+    if (!color) return null;
+    return (
+      MARK_COLOR_NAMES.find((name) => {
+        const c = rgbOf(MARK_COLORS[name]);
+        return c.r === color.r && c.g === color.g && c.b === color.b;
+      }) ?? null
+    );
+  }
+
+  const keyHint = (label: KeyLabel | undefined) => (label ? ` (${label.text})` : '');
 
   /** Ctrl+C (el copiar nativo): el texto lo arma `selectedText`, igual en los tres navegadores. */
   function onCopy(event: ClipboardEvent) {
@@ -498,13 +700,15 @@
     container.addEventListener('gesturestart', onGestureStart);
     container.addEventListener('gesturechange', onGestureChange);
     container.addEventListener('gestureend', (e) => e.preventDefault());
-    document.addEventListener('selectionchange', placeCopyPill);
+    document.addEventListener('selectionchange', placeSelectionPill);
     document.addEventListener('copy', onCopy);
+    container.addEventListener('click', onClick);
     return () => {
       destroyed = true;
       engine.rest(true); // sin vista, el Worker no guarda búferes
-      document.removeEventListener('selectionchange', placeCopyPill);
+      document.removeEventListener('selectionchange', placeSelectionPill);
       document.removeEventListener('copy', onCopy);
+      container.removeEventListener('click', onClick);
       stopWatching();
       clearTimeout(restTimer);
       cancelAnimationFrame(tileFrame);
@@ -544,7 +748,8 @@
         if (settled?.margin) settled = { ...settled, margin: false };
       }, REST_MS);
       scheduleTiles();
-      if (copyPill) placeCopyPill(); // la pastilla sigue a la selección
+      if (selectionPill) placeSelectionPill(); // las pastillas siguen a la selección
+      if (selectedAnnotation) placeAnnotationPill();
       if (pending || pendingPx || !started) return; // la vista va a otra posición: esta no cuenta
       if (moved) showPill = true;
       anchor = positionAt(layout, scrollTop);
@@ -609,42 +814,162 @@
           dpr={layout.dpr}
           {invert}
           matches={byPage.get(index) ?? NO_MATCHES}
+          revision={revisionOf(index)}
+          selectedKey={selectedAnnotation?.page === index ? selectedAnnotation.key : null}
           {onpainted}
           onlink={followLink}
+          onannotations={onPageAnnotations}
         />
       {/each}
     </div>
   </div>
-  {#if copyPill}
-    <!-- Pastilla «Copiar» (F-05): no se lleva el foco ni quita la selección al pulsarla. -->
-    <button
-      type="button"
-      class="copy-pill"
-      style:left="{copyPill.left}px"
-      style:top="{copyPill.top}px"
-      onmousedown={(e) => e.preventDefault()}
-      onclick={copySelection}
+  {#if selectionPill}
+    <!-- Pastilla de la selección (spec 002, «Aspecto»): Resaltar, Subrayar, Tachar | los cinco colores |
+         Copiar. Ningún botón se lleva el foco ni quita la selección al pulsarlo. -->
+    <div
+      class="pill-bar"
+      role="toolbar"
+      aria-label={t('marks.toolbar')}
+      style:--pill-color={MARK_COLORS[markColor]}
+      style:left="{selectionPill.left}px"
+      style:top="{selectionPill.top}px"
     >
-      <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-        <rect
-          x="5.5"
-          y="5.5"
-          width="8"
-          height="8"
-          rx="1.5"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.3"
-        />
-        <path
-          d="M10.5 3.5v-.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="1.3"
-        />
-      </svg>
-      <span>{t('copy.button')}</span>
-    </button>
+      <button
+        type="button"
+        class="tool"
+        aria-label={t('marks.highlight')}
+        aria-keyshortcuts={markKeys?.highlight.aria}
+        title={t('marks.highlight') + keyHint(markKeys?.highlight)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => markSelection('Highlight')}
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <rect x="2" y="9" width="12" height="4" rx="1" fill="var(--pill-color)" opacity="0.9" />
+          <path d="M5 8.5l4.5-6 2 1.5-4.5 6H5z" fill="none" stroke="currentColor" stroke-width="1.2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="tool"
+        aria-label={t('marks.underline')}
+        aria-keyshortcuts={markKeys?.underline.aria}
+        title={t('marks.underline') + keyHint(markKeys?.underline)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => markSelection('Underline')}
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path d="M4.5 2.5v5a3.5 3.5 0 0 0 7 0v-5" fill="none" stroke="currentColor" stroke-width="1.3" />
+          <path d="M3 14h10" stroke="var(--pill-color)" stroke-width="2" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="tool"
+        aria-label={t('marks.strike')}
+        aria-keyshortcuts={markKeys?.strikeOut.aria}
+        title={t('marks.strike') + keyHint(markKeys?.strikeOut)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => markSelection('StrikeOut')}
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path
+            d="M11 4.5c-.5-1.2-1.7-2-3.2-2-1.8 0-3.1 1-3.1 2.4 0 2.9 6.6 2 6.6 5.3 0 1.5-1.4 2.6-3.4 2.6-1.6 0-3-.8-3.5-2.1"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.3"
+          />
+          <path d="M2 8h12" stroke="var(--pill-color)" stroke-width="1.8" />
+        </svg>
+      </button>
+      <span class="divider" aria-hidden="true"></span>
+      <div class="swatches" role="group" aria-label={t('marks.colors')}>
+        {#each MARK_COLOR_NAMES as name, k (name)}
+          <button
+            type="button"
+            class="swatch"
+            style:--swatch={MARK_COLORS[name]}
+            aria-label={t(`color.${name}`)}
+            aria-pressed={markColor === name}
+            aria-keyshortcuts={markKeys?.colors[k]?.aria}
+            title={t(`color.${name}`) + keyHint(markKeys?.colors[k])}
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => onmarkcolor?.(name)}
+          ></button>
+        {/each}
+      </div>
+      <span class="divider" aria-hidden="true"></span>
+      <button type="button" class="copy" onmousedown={(e) => e.preventDefault()} onclick={copySelection}>
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <rect
+            x="5.5"
+            y="5.5"
+            width="8"
+            height="8"
+            rx="1.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.3"
+          />
+          <path
+            d="M10.5 3.5v-.5a1 1 0 0 0-1-1h-6a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.3"
+          />
+        </svg>
+        <span>{t('copy.button')}</span>
+      </button>
+    </div>
+  {/if}
+  {#if annotationPill && selectedAnnotation}
+    {@const current = colorName(selectedAnnotation.color)}
+    <!-- Pastilla de la anotación seleccionada (spec 002, «Aspecto»): colores | Borrar. Una nota suelta,
+         sin colores (llega en el tramo 2, con «Nota»). -->
+    <div
+      class="pill-bar"
+      role="toolbar"
+      aria-label={t('annotation.toolbar')}
+      style:left="{annotationPill.left}px"
+      style:top="{annotationPill.top}px"
+    >
+      {#if selectedAnnotation.subtype !== 'Text'}
+        <div class="swatches" role="group" aria-label={t('marks.colors')}>
+          {#each MARK_COLOR_NAMES as name, k (name)}
+            <button
+              type="button"
+              class="swatch"
+              style:--swatch={MARK_COLORS[name]}
+              aria-label={t(`color.${name}`)}
+              aria-pressed={current === name}
+              aria-keyshortcuts={markKeys?.colors[k]?.aria}
+              title={t(`color.${name}`) + keyHint(markKeys?.colors[k])}
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => onannotationcolor?.(name)}
+            ></button>
+          {/each}
+        </div>
+        <span class="divider" aria-hidden="true"></span>
+      {/if}
+      <button
+        type="button"
+        class="copy"
+        aria-keyshortcuts={markKeys?.deleteAnnotation.aria}
+        title={t('annotation.delete') + keyHint(markKeys?.deleteAnnotation)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => ondeleteannotation?.()}
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path
+            d="M3 4.5h10M6.5 4.5V3h3v1.5M4.5 4.5l.6 8.5h5.8l.6-8.5"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.3"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{t('annotation.delete')}</span>
+      </button>
+    </div>
   {/if}
   <!-- Anillo de foco del área de lectura: cuatro barras encima, fuera del área desplazable. -->
   <div class="ring" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
@@ -724,22 +1049,91 @@
     pointer-events: none;
     white-space: nowrap;
   }
-  /* Pastilla «Copiar» (spec, «Aspecto»): oscura, con icono, sobre la selección. */
-  .copy-pill {
+  /* Pastillas (spec 002, «Aspecto»): oscuras, como la de «Copiar» de la 001, sobre la selección o
+     sobre la anotación seleccionada, en grupos separados por una línea fina. */
+  .pill-bar {
     position: absolute;
     z-index: 10;
+    width: max-content;
     display: flex;
     align-items: center;
-    gap: 0.4rem;
-    padding: 0.3rem 0.75rem;
-    border: 0;
+    gap: 2px;
+    padding: 3px 4px;
     border-radius: 999px;
-    background: rgb(20 20 20 / 88%);
+    background: rgb(20 20 20 / 90%);
     color: #fff;
     transform: translateX(-50%);
     white-space: nowrap;
+    box-shadow: 0 2px 8px rgb(0 0 0 / 25%);
   }
-  .copy-pill:hover {
-    background: rgb(0 0 0 / 92%);
+  /* Nada se encoge: la pastilla va en posición absoluta y, cerca del borde derecho del área, el ancho
+     disponible es menor que el suyo; sin esto, los iconos y los colores se aplastaban. */
+  .pill-bar > *,
+  .pill-bar .swatches > * {
+    flex: none;
+  }
+  .pill-bar button {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+  }
+  .pill-bar .tool {
+    width: 30px;
+    height: 28px;
+    border-radius: 999px;
+  }
+  .pill-bar .copy {
+    gap: 0.4rem;
+    height: 28px;
+    padding: 0 0.7rem 0 0.55rem;
+    border-radius: 999px;
+  }
+  .pill-bar .tool:hover,
+  .pill-bar .copy:hover {
+    background: rgb(255 255 255 / 14%);
+  }
+  .pill-bar button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .pill-bar .divider {
+    width: 1px;
+    height: 18px;
+    margin: 0 4px;
+    background: rgb(255 255 255 / 25%);
+  }
+  .pill-bar .swatches {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+  }
+  /* Los colores, en círculo; el elegido, con un anillo blanco separado del círculo. */
+  .pill-bar .swatch {
+    position: relative;
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+  }
+  .pill-bar .swatch::before {
+    content: '';
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--swatch);
+  }
+  .pill-bar .swatch[aria-pressed='true']::after {
+    content: '';
+    position: absolute;
+    inset: 2px;
+    border: 2px solid #fff;
+    border-radius: 50%;
+  }
+  .pill-bar .swatch:hover::before {
+    transform: scale(1.12);
   }
 </style>

@@ -5,10 +5,13 @@
 import {
   EngineError,
   type Annotation,
+  type AnnotationEntry,
+  type AnnotationKey,
   type Clip,
   type Color,
   type Destination,
   type DocumentId,
+  type NewMark,
   type OpenDocument,
   type OperationName,
   type Operations,
@@ -17,6 +20,7 @@ import {
   type Place,
   type Rect,
   type RenderedPage,
+  type Rgb,
   type Rotation,
   type SearchMatch,
   type SerializedError,
@@ -283,8 +287,31 @@ export class Engine {
     return this.call('createHighlight', { id, page, rects, color });
   }
 
-  annotations(id: DocumentId, page: number): Promise<Annotation[]> {
-    return this.call('annotations', { id, page });
+  annotations(id: DocumentId, page: number, signal?: AbortSignal): Promise<Annotation[]> {
+    return this.call('annotations', { id, page }, { signal });
+  }
+
+  /** Crea una marca en el documento de la vista (spec 002). Devuelve su identidad y sus cuadriláteros. */
+  createAnnotation(
+    id: DocumentId,
+    page: number,
+    mark: NewMark,
+  ): Promise<{ key: AnnotationKey; quads: Rect[] }> {
+    return this.call('createAnnotation', { id, page, mark });
+  }
+
+  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, color: Rgb): Promise<void> {
+    return this.call('updateAnnotation', { id, page, key, color });
+  }
+
+  /** Entradas de la vista Anotaciones de las páginas [from, to), del fichero tal como está guardado. */
+  annotationList(id: DocumentId, from: number, to: number, signal?: AbortSignal): Promise<AnnotationEntry[]> {
+    return this.call('annotationList', { id, from, to }, { signal });
+  }
+
+  /** Oculta (borrar) o muestra (deshacer el borrado) una anotación en el documento de la vista. */
+  setAnnotationHidden(id: DocumentId, page: number, key: AnnotationKey, hidden: boolean): Promise<void> {
+    return this.call('setAnnotationHidden', { id, page, key, hidden });
   }
 
   async save(id: DocumentId, { incremental }: { incremental: boolean }): Promise<Uint8Array<ArrayBuffer>> {

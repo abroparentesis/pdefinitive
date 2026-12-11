@@ -152,7 +152,10 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
   - un `Highlight` (#FFFF00), un `Underline` y un `StrikeOut`, cada uno sobre una línea conocida, y una nota `Text` con su `Popup` y su `/Contents`;
   - una sin `/NM`, para ejercer la identidad por número de objeto;
   - además, un `FreeText` y un enlace, que se ven pero no se seleccionan ni se listan.
-- **`fixtures/firmado.pdf`**, con `fixtures/firma-prueba.key.pem` y `fixtures/firma-prueba.crt.pem` (T-16), como dice la spec. La clave y el certificado se generan una vez (`generate-fixtures.mjs --test-key`) y se versionan; el certificado, con fechas de validez y número de serie fijos. La firma RSA PKCS#1 v1.5 es determinista, así que con la fecha fija el PDF sale igual cada vez.
+- **`fixtures/firmado.pdf`**, con `fixtures/firma-prueba.crt.pem` (T-16), como dice la spec. La clave privada no se versiona:
+  - `generate-fixtures.mjs` la genera en memoria, RSA 2.048, con `node-forge` y un generador de aleatorios con semilla fija (`forge.random.createInstance` con su `seedFileSync`), y nunca la escribe en disco;
+  - si con esa semilla la clave no saliera igual en cada generación, se genera una vez, se firma, y se descarta: se versionan solo el certificado y `firmado.pdf`, y el generador deja de regenerar ese fichero y solo comprueba que el certificado y la firma verifican;
+  - el certificado, con fechas de validez y número de serie fijos. La firma RSA PKCS#1 v1.5 es determinista, así que con la clave y la fecha fijas el PDF sale igual cada vez.
 - **Copia anotada del PDF de 1.000 páginas** (no es un fixture: sale de `corpus/`): `tools/annotated-copy.mjs`, con pdf-lib, escribe en un temporal una copia con un resaltado con nota en cada página. La usan CA7 (E2E-web) y CA16 (`measure-desktop.mjs`). Sin `corpus/`, se saltan.
 - `contrasena.pdf` (CA14), `texto.pdf` (CA1, CA2 y CA20) y `varias-paginas.pdf` ya existen.
 
@@ -170,6 +173,13 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
 - Cada criterio, al menos una vez en Chromium, Firefox y WebKit (en la CI). Guardar: Chromium por OPFS; Firefox y WebKit, por descarga.
 - Lo del PDF de 1.000 páginas (CA7 y CA10), solo en local, donde está `corpus/`: CA7 en Chromium y Firefox; CA10 en Chromium y en el escritorio.
 - La suite tiene que seguir por debajo de 10 min (CA21). Cada cierre de tramo anota cuánto suman sus tests; si la suite se acerca al límite, se recorta antes de seguir (constitución §7).
+
+### Cambios posteriores a la aprobación
+Del 2026-12-11, antes del tramo 1, decididos por el arquitecto con el mantenedor (también en la spec, «Cambios posteriores a la aprobación»):
+- Sin `/T` en lo que crea la app, tampoco en su `Popup` (F-10); CA4 y CA5 lo comprueban con pdf.js (T-11, T-12, T-13).
+- Firefox y Safari: la copia descargada cuenta como guardado y el aviso dice que el original no cambia (F-11; T-19, T-20).
+- T-16: la clave privada de prueba no se versiona (ver «Fixtures nuevos»).
+- T-26: la medida de CA16 la lanza Claude Code al cerrar el tramo 4, con la GPU integrada.
 
 ## Tramo 1 — Marcar, vista Anotaciones y deshacer (F-09, vista Anotaciones, P1)
 
@@ -193,7 +203,7 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
 - Qué: `annotations`, `createAnnotation` (marcas), `updateAnnotation` (color) y `setAnnotationHidden`; la identidad; el índice de carácter en `TextRun`; la `/AP` del resaltado con «multiplicar».
 - Test primero (`core.test.ts`, leyendo con pdf.js lo que guarda el `save` de H0, que sigue hasta T-17):
   - cada tipo, con `QuadPoints` sobre las cajas de la línea conocida de `texto.pdf` (± 1 pt), un cuadrilátero por línea;
-  - `/C` con los bytes exactos de cada color, `/CA` 1, `/NM` único, `/M` y `/AP`; en el resaltado, `/BM /Multiply`;
+  - `/C` con los bytes exactos de cada color, `/CA` 1, `/NM` único, `/M` y `/AP`, y sin `/T`; en el resaltado, `/BM /Multiply`;
   - cambiar el color cambia `/C` y la `/AP`;
   - ocultar quita la anotación del pintado (un píxel vuelve al blanco) y mostrar la devuelve, con la misma identidad;
   - en `anotado.pdf`, la identidad por `/NM` y, en la que no lo tiene, por número de objeto, la misma al abrir dos veces los mismos bytes.
@@ -250,7 +260,7 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
   - un resaltado con nota tiene su `/Contents` y un `Popup` enlazado en los dos sentidos;
   - borrar la nota deja el resaltado sin `/Contents` ni `Popup`; borrar el resaltado quita también su `Popup`;
   - la nota suelta queda en el punto (± 2 pt), con `/Name /Comment`, `/C` amarillo y una `/AP` que se pinta;
-  - cambiar el texto genera de nuevo la `/AP`; ninguna lleva `/T`.
+  - cambiar el texto genera de nuevo la `/AP`; ninguna lleva `/T`, tampoco su `Popup`.
 
 **T-12 · Editor de nota.** Criterios: CA4, CA22 (editar una nota).
 - Qué:
@@ -275,9 +285,9 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
 ## Tramo 3 — Guardar (F-11, D-02, fallos de la constitución §3, CA14, CA17)
 
 **T-16 · Fixture firmado y verificador.** Criterios: CA11 (base).
-- Qué: se instala `node-forge` como dependencia de desarrollo, con su licencia comprobada a mano; `firmado.pdf` con su clave y su certificado; el verificador `tools/verify-signature.mjs` (ver «Fixtures nuevos»).
+- Qué: se instala `node-forge` como dependencia de desarrollo, con su licencia comprobada a mano; `firmado.pdf` y su certificado, sin versionar la clave privada; el verificador `tools/verify-signature.mjs` (ver «Fixtures nuevos»).
 - Test primero (vitest):
-  - el generador da el mismo `firmado.pdf` cada vez;
+  - el generador da el mismo `firmado.pdf` cada vez, y en `fixtures/` no hay ninguna clave privada (ningún `PRIVATE KEY`);
   - el verificador da la firma por válida, y por no válida si cambia un byte dentro del `ByteRange`;
   - sigue válida tras añadir una revisión incremental al final.
 
@@ -339,7 +349,7 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
 - Test primero: la comprobación misma.
 
 **T-26 · Memoria con anotaciones (CA16).** Criterios: CA16.
-- Qué: `measure-desktop.mjs --annotated` abre la copia anotada (T-01); tres pasadas de CA5 con y sin anotaciones, y una con la vista Anotaciones en lugar de Miniaturas. Se ejecuta una vez, con la build de release y la GPU integrada, con plazo y fuera de la suite; las cifras van a `changelog.md`.
+- Qué: `measure-desktop.mjs --annotated` abre la copia anotada (T-01); tres pasadas de CA5 con y sin anotaciones, y una con la vista Anotaciones en lugar de Miniaturas. La lanza Claude Code una vez, al cerrar el tramo 4, con la build de release y la GPU integrada (`--gpu low-power`), con plazo y fuera de la suite; las cifras van a `changelog.md` y al REPORTE.
 - Test primero: la medida (mediana de los picos con anotaciones ≤ la de sin anotaciones + 15 MB; ninguna pasada con pico ≥ 700 MB ni reposo a 60 s ≥ 400 MB).
 
 **T-27 · Recorrido CA20 y atajos (CA19).** Criterios: CA20, CA19.

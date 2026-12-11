@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import type { Engine } from '../../src/engine/engine';
+import type { Action } from '../../src/ui/shortcuts';
 import { linkRect } from '../../tools/generate-fixtures.mjs';
 
 export const ROOT = join(import.meta.dirname, '..', '..');
@@ -60,6 +61,29 @@ export const test = base.extend<{ requests: string[]; tmp: string }>({
   ],
 });
 export { expect };
+
+/** Acciones de la tabla de atajos que llegan con la spec 002 (H2): las recorre anotar.spec.ts (CA19);
+ *  el recorrido de H1 (h1.spec.ts, CA14 de la 001), las demás. */
+export const H2_ACTIONS: readonly Action[] = [
+  'save',
+  'saveAs',
+  'undo',
+  'redo',
+  'highlight',
+  'underline',
+  'strikeOut',
+  'note',
+  'colorYellow',
+  'colorGreen',
+  'colorBlue',
+  'colorPink',
+  'colorRed',
+  'deleteAnnotation',
+  'addNote',
+];
+/** Las de H2 que aún no hacen nada: Nota y Añadir nota llegan en el tramo 2; Guardar y Guardar como…,
+ *  en el 3. Cada tramo quita de aquí las suyas. */
+export const H2_PENDING: readonly Action[] = ['note', 'addNote', 'save', 'saveAs'];
 
 /** Abre un PDF por el diálogo: con Ctrl+O (por defecto), con el botón de la pantalla vacía o desde
  *  el menú. */
@@ -202,6 +226,25 @@ export interface HarnessWindow {
     }[];
     savedPosition: () => Promise<{ page: number; offset: number; zoom: unknown } | null>;
     search: () => { query: string; count: number; current: number; done: boolean } | null;
+    annotations: () => {
+      selected: {
+        page: number;
+        key: string;
+        subtype: string;
+        color: { r: number; g: number; b: number } | null;
+      } | null;
+      entries: {
+        key: string;
+        subtype: string;
+        page: number;
+        color: { r: number; g: number; b: number } | null;
+        text: string;
+        contents: string;
+      }[];
+      listDone: boolean;
+    } | null;
+    history: () => { undo: number; redo: number } | null;
+    dirty: () => boolean;
     killWorker: (docId: number, afterMs?: number) => Promise<void>;
   };
 }

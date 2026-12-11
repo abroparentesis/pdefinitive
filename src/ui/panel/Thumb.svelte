@@ -21,6 +21,7 @@
     height,
     dpr,
     current,
+    revision = 0,
     onselect,
   }: {
     engine: Engine;
@@ -36,6 +37,8 @@
     height: number;
     dpr: number;
     current: boolean;
+    /** Cambios de anotaciones de la página (spec 002): al cambiar, se pinta de nuevo. */
+    revision?: number;
     onselect: (index: number) => void;
   } = $props();
 
@@ -48,6 +51,7 @@
     if (!canvas) return;
     const shown = rotatedSize(size, rotation);
     const scale = (width / shown.width) * dpr;
+    void revision; // se pinta de nuevo al cambiar una anotación; se ve la anterior mientras llega
     const controller = new AbortController();
     painted = false;
     engine.render(id, index, scale, { signal: controller.signal, priority: 'low', rotation, invert }).then(

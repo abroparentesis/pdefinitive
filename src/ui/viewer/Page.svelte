@@ -2,6 +2,8 @@
   import { untrack } from 'svelte';
   import {
     EngineError,
+    type Annotation,
+    type AnnotationKey,
     type DocumentId,
     type Engine,
     type LinkTarget,
@@ -37,8 +39,11 @@
     dpr = 1,
     invert = false,
     matches = [],
+    revision = 0,
+    selectedKey = null,
     onpainted,
     onlink,
+    onannotations,
   }: {
     engine: Engine;
     id: DocumentId;
@@ -65,8 +70,15 @@
     /** Modo noche (F-08): la página con los colores invertidos. */
     invert?: boolean;
     matches?: PageMatch[];
+    /** Cambios de anotaciones de la página (spec 002): al cambiar, se pinta de nuevo (también sus
+     *  teselas) y se leen otra vez sus anotaciones. */
+    revision?: number;
+    /** Identidad de la anotación seleccionada si es de esta página: lleva el contorno de acento. */
+    selectedKey?: AnnotationKey | null;
     onpainted?: (index: number) => void;
     onlink?: (target: LinkTarget) => void;
+    /** Las anotaciones editables de la página, cada vez que se leen (para seleccionarlas). */
+    onannotations?: (index: number, list: Annotation[]) => void;
   } = $props();
 
   let canvasEl: HTMLCanvasElement | undefined;
@@ -76,6 +88,7 @@
   let heldScale = 0;
   let heldRotation: Rotation = 0;
   let heldInvert = false;
+  let heldRevision = 0;
   /** El lienzo ya tiene la página invertida (los tests de CA13 esperan a esto para leer un píxel). */
   let shownInverted = $state(false);
 
@@ -110,6 +123,7 @@
     const target = want === 'full' ? scale : lowScale;
     const turn = rotation;
     const inverted = invert;
+    const rev = revision;
     const has = untrack(() => held);
     if (want === 'none') {
       // En reposo, lo que no se ve suelta sus píxeles.
@@ -123,7 +137,14 @@
     // sin nada hasta que haga falta verla. Con teselas sí se pinta: es la base que queda bajo ellas en
     // reposo, y nunca se ve en blanco una tesela que falte.
     if (want === 'low' && has !== 'full' && !tiled) return;
-    if (has === want && heldScale === target && heldRotation === turn && heldInvert === inverted) return;
+    if (
+      has === want &&
+      heldScale === target &&
+      heldRotation === turn &&
+      heldInvert === inverted &&
+      heldRevision === rev
+    )
+      return;
     const controller = new AbortController();
     // Con teselas, la base ampliada solo cubre lo que aún no tiene tesela: va después de ellas.
     const priority = want === 'full' && !untrack(() => tiled) ? 'high' : 'low';
@@ -137,6 +158,7 @@
           heldScale = target;
           heldRotation = turn;
           heldInvert = inverted;
+          heldRevision = rev;
           shownInverted = inverted;
           held = want;
           status = 'painted';
@@ -192,6 +214,40 @@
     return () => controller.abort();
   });
 
+  // Anotaciones editables de la página (spec 002), cuando ya está pintada y tras cada cambio: con
+  // ellas se selecciona una con un clic y se dibuja el contorno de la seleccionada.
+  let annotations = $state.raw<Annotation[]>([]);
+  $effect(() => {
+    if (!wantsText) return;
+    void revision;
+    const controller = new AbortController();
+    engine.annotations(id, index, controller.signal).then(
+      (list) => {
+        if (controller.signal.aborted) return;
+        annotations = list.filter((a) => a.editable);
+        onannotations?.(index, annotations);
+      },
+      () => {
+        // Sin anotaciones legibles, la página se ve igual y no se selecciona ninguna.
+      },
+    );
+    return () => controller.abort();
+  });
+
+  /** Caja de la anotación seleccionada en la página girada: la unión de sus cajas. */
+  const outline = $derived.by(() => {
+    if (selectedKey === null) return null;
+    const annotation = annotations.find((a) => a.key === selectedKey);
+    if (!annotation || annotation.areas.length === 0) return null;
+    const boxes = annotation.areas.map((a) => rotateArea(a, rotation));
+    return {
+      left: Math.min(...boxes.map((b) => b.left)),
+      top: Math.min(...boxes.map((b) => b.top)),
+      right: Math.max(...boxes.map((b) => b.right)),
+      bottom: Math.max(...boxes.map((b) => b.bottom)),
+    };
+  });
+
   function usable(link: PageLink): boolean {
     if (link.target.kind === 'internal') return true;
     return link.target.kind === 'uri' && externalUrl(link.target.uri) !== null;
@@ -221,7 +277,7 @@
   <canvas bind:this={canvasEl} class="base" aria-hidden="true"></canvas>
   {#if tiled}
     {#each tiles as tile (`${tileScale}:${rotation}:${invert}:${tile.key}`)}
-      <TileView {engine} {id} {index} {tile} scale={tileScale} {rotation} {dpr} {invert} />
+      <TileView {engine} {id} {index} {tile} scale={tileScale} {rotation} {dpr} {invert} {revision} />
     {/each}
   {/if}
   <!-- Resaltados de la búsqueda: capas de un solo color, translúcidas, sin pintar sobre el lienzo. -->
@@ -239,6 +295,18 @@
       ></div>
     {/each}
   {/each}
+  {#if outline}
+    <!-- Contorno de la anotación seleccionada (spec 002, «Aspecto»): un solo elemento, del tamaño de
+         la anotación, para no sumar capas (001, «Pintado a zum alto»). -->
+    <div
+      class="annotation-outline"
+      data-selected-annotation={selectedKey}
+      style:left="{outline.left * 100}%"
+      style:top="{outline.top * 100}%"
+      style:width="{(outline.right - outline.left) * 100}%"
+      style:height="{(outline.bottom - outline.top) * 100}%"
+    ></div>
+  {/if}
   {#if runs.length > 0}
     <TextLayer {runs} {index} {width} {height} {rotation} />
   {/if}
@@ -310,6 +378,17 @@
   }
   .match.current {
     background: color-mix(in srgb, var(--search-current) 65%, transparent);
+  }
+  /* Contorno de acento de la anotación seleccionada, 2 px por fuera, sin tapar el texto. */
+  .annotation-outline {
+    position: absolute;
+    z-index: 3;
+    margin: -3px 0 0 -3px;
+    padding: 1px;
+    border: 2px solid var(--accent);
+    border-radius: 2px;
+    pointer-events: none;
+    will-change: transform;
   }
   /* Zona pulsable de un enlace: transparente, encima de la página, las teselas y el texto. */
   .link {

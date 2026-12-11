@@ -3,6 +3,7 @@
  * única del CSS (`themeCss`) y del test de contraste (`tokens.test.ts`), que lee de aquí los pares en
  * vez de tener su propia lista.
  */
+import type { MarkColor } from '../../platform/appdata';
 import type { UseKind } from './contrast';
 
 export const THEMES = {
@@ -38,6 +39,25 @@ export const PAGE_COLORS = {
   searchCurrent: '#FFAE3D',
   selection: 'rgba(47, 91, 211, 0.24)',
 } as const;
+
+/** Colores de las marcas (spec 002, P2): los leen la pastilla, el motor y los tests. En el orden de
+ *  las teclas 1 a 5. El `/C` que escribe el motor es cada canal / 255 (tasks.md, «Colores»). */
+export const MARK_COLORS: Readonly<Record<MarkColor, string>> = Object.freeze({
+  yellow: '#FFD400',
+  green: '#8EDE6B',
+  blue: '#5CACFF',
+  pink: '#FF8FCA',
+  red: '#E5484D',
+});
+
+/** Razón de luminancia mínima entre dos colores de marca, y entre uno y los de la búsqueda. */
+export const MARK_MIN_RATIO = 1.12;
+
+/** Un color `#rrggbb` en bytes. */
+export function rgbOf(hex: string): { r: number; g: number; b: number } {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return { r, g, b };
+}
 
 export interface ContrastPair {
   readonly foreground: TokenName;

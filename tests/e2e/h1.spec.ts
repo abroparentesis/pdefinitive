@@ -3,11 +3,12 @@
 // enlace interno → buscar → seleccionar y copiar → zum, giro e ir a página → cambiar de pestaña →
 // tema oscuro e invertir → cerrar y recargar → reabrir desde recientes en su posición.
 // CA14: cada acción de la tabla de atajos (`src/ui/shortcuts.ts`) se ejecuta aquí con el suyo, y el
-// test falla si alguna se queda sin usar. CA15: el test de red (fixture `requests`) lo cubre entero.
+// test falla si alguna se queda sin usar; las de la spec 002 (`H2_ACTIONS`), en anotar.spec.ts. CA15: el test de red (fixture `requests`) lo cubre entero.
 import type { Page } from '@playwright/test';
 import { ACTIONS, ariaCombo, combosOf, type Action } from '../../src/ui/shortcuts';
 import { FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
 import {
+  H2_ACTIONS,
   copied,
   dragAcross,
   dropFile,
@@ -220,6 +221,6 @@ test('H1, web (CA16): empty screen, drop with password and dialog, index, thumbn
     .toBeLessThanOrEqual(1);
   await expect(pdfPage(page, 7)).toHaveAttribute('data-inverted', '');
 
-  // CA14: ninguna acción de la tabla se ha quedado sin su atajo.
-  expect([...pressed].sort()).toEqual([...ACTIONS].sort());
+  // CA14: ninguna acción de la tabla (salvo las de H2) se ha quedado sin su atajo.
+  expect([...pressed].sort()).toEqual(ACTIONS.filter((a) => !H2_ACTIONS.includes(a)).sort());
 });

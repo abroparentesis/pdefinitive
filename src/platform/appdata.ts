@@ -10,16 +10,23 @@ export const MAX_RECENTS = 10;
 
 export type ThemeSetting = 'system' | 'light' | 'dark';
 
+/** Colores de las marcas (spec 002, P2), en el orden de las teclas 1 a 5. Sus valores, en tokens.ts. */
+export const MARK_COLOR_NAMES = ['yellow', 'green', 'blue', 'pink', 'red'] as const;
+export type MarkColor = (typeof MARK_COLOR_NAMES)[number];
+
 export interface Settings {
   version: 1;
   theme: ThemeSetting;
   invertPages: boolean;
+  /** Color de la siguiente marca (spec 002, F-09). Campo nuevo de la v1, con valor por defecto. */
+  markColor: MarkColor;
 }
 
 export const DEFAULT_SETTINGS: Readonly<Settings> = Object.freeze({
   version: 1,
   theme: 'system',
   invertPages: false,
+  markColor: 'yellow',
 });
 
 /** Zum guardado con la posición (F-02). `capped`: el ajuste al ancho con que se abre, que no pasa del
@@ -176,5 +183,6 @@ export function parseSettings(data: unknown): Settings {
     version: 1,
     theme: data.theme === 'light' || data.theme === 'dark' || data.theme === 'system' ? data.theme : 'system',
     invertPages: typeof data.invertPages === 'boolean' ? data.invertPages : false,
+    markColor: MARK_COLOR_NAMES.find((c) => c === data.markColor) ?? 'yellow',
   };
 }

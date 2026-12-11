@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { annotatedCopy, noteOf } from './annotated-copy.mjs';
 import {
+  ANNOTATED,
   FIXED_IDS,
   INDEX_XYZ_TOP,
   KNOWN_LINE,
@@ -140,6 +142,69 @@ describe('fixture generator', () => {
     expect(links[0].dest).toEqual([expect.anything(), { name: 'Fit' }]);
     expect(links[1].dest).toBe('capitulo-4');
     expect(links.map((l) => l.rect.map(Math.round))).toEqual(LINKS_RECTS);
+    await task.destroy();
+  });
+
+  // Lo que ve otro lector (pdf.js): tipo, color, autor, /AP y nota. Lo que ve PDFium (cuáles son
+  // editables y su identidad) lo comprueba src/engine/core.test.ts.
+  test('anotado.pdf: the other reader’s markup, note, free text and link, each with its /AP', async () => {
+    const { 'anotado.pdf': bytes } = await buildFixtures();
+    expect(latin1(bytes).toUpperCase()).toContain(`<${FIXED_IDS['anotado.pdf'].toUpperCase()}>`);
+    const task = getDocument({ data: new Uint8Array(bytes), standardFontDataUrl: PDFJS_FONTS });
+    const pdf = await task.promise;
+    expect(pdf.numPages).toBe(2);
+    const first = await (await pdf.getPage(1)).getAnnotations();
+    const second = await (await pdf.getPage(2)).getAnnotations();
+    expect(first.map((a) => a.subtype)).toEqual(['Highlight', 'Underline', 'StrikeOut', 'FreeText', 'Link']);
+    expect(second.map((a) => a.subtype)).toEqual(['Text', 'Popup']);
+    const bytesOf = (rgb) => rgb.map((c) => Math.round(c * 255));
+    const [highlight, underline, strikeOut, freeText] = first;
+    const [note] = second;
+    for (const [annot, color] of [
+      [highlight, ANNOTATED.colors.highlight],
+      [underline, ANNOTATED.colors.underline],
+      [strikeOut, ANNOTATED.colors.strikeOut],
+      [note, ANNOTATED.colors.note],
+    ]) {
+      expect(annot.hasAppearance, annot.subtype).toBe(true);
+      expect(annot.titleObj.str).toBe(ANNOTATED.author);
+      expect(annot.modificationDate).toBe('D:20260101000000Z');
+      expect([...annot.color]).toEqual(bytesOf(color));
+    }
+    expect(freeText.hasAppearance).toBe(true);
+    expect(highlight.id).not.toBe(strikeOut.id);
+    // Las que llevan /NM (el tachado no: identidad por número de objeto).
+    const text = latin1(bytes);
+    expect(text).toContain(`/NM (${ANNOTATED.names.highlight})`);
+    expect(text).toContain(`/NM (${ANNOTATED.names.underline})`);
+    expect(text.match(/\/NM \(/g)).toHaveLength(3); // resaltado, subrayado y nota
+    // Cada marca, sobre su línea: el cuadrilátero va de x = 72 y su centro cae cerca de la base + 4.
+    ANNOTATED.lines[0].slice(1, 4).forEach(([y], k) => {
+      const quad = first[k].quadPoints;
+      expect(quad[0]).toBeCloseTo(72, 3);
+      expect((quad[1] + quad[5]) / 2).toBeCloseTo(y + 4, 3);
+    });
+    expect(note.contentsObj.str).toBe(ANNOTATED.note);
+    expect(second[1].parentRect.map(Math.round)).toEqual([...ANNOTATED.noteRect]);
+    // El resaltado multiplica en su /AP.
+    expect(text).toMatch(/\/BM \/Multiply/);
+    await task.destroy();
+  });
+
+  test('annotated-copy.mjs: a highlight with its note and Popup on every page of varias-paginas.pdf', async () => {
+    const { 'varias-paginas.pdf': original } = await buildFixtures();
+    const copy = await annotatedCopy(original);
+    expect(Buffer.from(original).equals(Buffer.from(copy))).toBe(false);
+    const task = getDocument({ data: new Uint8Array(copy), standardFontDataUrl: PDFJS_FONTS });
+    const pdf = await task.promise;
+    expect(pdf.numPages).toBe(12);
+    for (let n = 1; n <= 12; n++) {
+      const annots = await (await pdf.getPage(n)).getAnnotations();
+      expect(annots.map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
+      expect(annots[0].contentsObj.str).toBe(noteOf(n - 1));
+      expect(annots[0].hasAppearance).toBe(true);
+      expect([...annots[0].color]).toEqual([255, 212, 0]);
+    }
     await task.destroy();
   });
 });

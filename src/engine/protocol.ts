@@ -72,8 +72,72 @@ export interface OpenDocument {
   pageCount: number;
 }
 
+/** Color RGB 0–255, sin opacidad: el de las anotaciones de la spec 002 (`/CA` 1). */
+export interface Rgb {
+  r: number;
+  g: number;
+  b: number;
+}
+
+/** Marcas de texto que crea y edita la app (spec 002, F-09). */
+export const MARK_SUBTYPES = ['Highlight', 'Underline', 'StrikeOut'] as const;
+export type MarkSubtype = (typeof MARK_SUBTYPES)[number];
+/** Tipos que se seleccionan, se editan y se listan (tasks.md, «Anotaciones en el motor»). */
+export type EditableSubtype = MarkSubtype | 'Text';
+
+/**
+ * Identidad de una anotación en su página (tasks.md, «Identidad»): `nm:<NM>` si su `/NM` es único en
+ * la página; si no, `obj:<número de objeto>`. La misma en el documento de la vista y en cualquier otro
+ * abierto con los mismos bytes.
+ */
+export type AnnotationKey = string;
+
+/** Una anotación de una página del documento de la vista. Las ocultas (marca `Hidden` o `NoView`) y
+ *  los `Popup` no salen: un `Popup` es parte de su anotación. */
 export interface Annotation {
+  /** `null`: sin `/NM` único ni número de objeto; se ve, pero no se edita. */
+  key: AnnotationKey | null;
   subtype: string;
+  /** Se selecciona, se edita y se lista (los tipos editables, con identidad). */
+  editable: boolean;
+  /** `/C`, o `null` si no lo tiene. */
+  color: Rgb | null;
+  /** Cajas en la página mostrada: una por cuadrilátero en las marcas; el rectángulo en las demás. */
+  areas: Area[];
+  /** `/Contents`: la nota. */
+  contents: string;
+}
+
+/** Una entrada de la vista Anotaciones (spec 002), leída del fichero tal como está guardado. */
+export interface AnnotationEntry {
+  key: AnnotationKey;
+  subtype: EditableSubtype;
+  /** Página, desde 0. */
+  page: number;
+  color: Rgb | null;
+  /** Esquina superior izquierda de su caja en la página mostrada (fracciones), para ordenar. */
+  top: number;
+  left: number;
+  /** Texto marcado (vacío en una nota suelta) y comienzo de la nota, recortados a 200 caracteres. */
+  text: string;
+  contents: string;
+}
+
+/** Caracteres de PDFium de una página: `[start, start + count)`, como en `TextRun`. */
+export interface CharRange {
+  start: number;
+  count: number;
+}
+
+/** Una marca nueva (spec 002, F-09): sobre un rango de caracteres de la selección o, para rehacer y
+ *  para D-02, sobre los cuadriláteros que ya se calcularon. */
+export interface NewMark {
+  subtype: MarkSubtype;
+  /** `/NM` propio: `pdefinitive-` y un UUID. */
+  name: string;
+  color: Rgb;
+  chars?: CharRange;
+  quads?: Rect[];
 }
 
 /** Destino en el documento: página (desde 0) y, si lo trae, el punto que va arriba a la izquierda,
@@ -135,6 +199,9 @@ export interface TextRun {
   text: string;
   area: Area;
   newline: boolean;
+  /** Caracteres de PDFium del trozo: la selección se traduce a un rango de ellos (spec 002, F-09). */
+  start: number;
+  count: number;
 }
 
 export type ErrorCode =
@@ -195,6 +262,13 @@ export interface Operations {
   crash: [{ id: DocumentId; afterMs: number }, void];
   createHighlight: [{ id: DocumentId; page: number; rects: Rect[]; color: Color }, void];
   annotations: [{ id: DocumentId; page: number }, Annotation[]];
+  // Spec 002 (tasks.md, «Anotaciones en el motor»): crear, editar y ocultar en el documento de la
+  // vista, que nunca borra (borrar oculta) y nunca se guarda.
+  createAnnotation: [{ id: DocumentId; page: number; mark: NewMark }, { key: AnnotationKey; quads: Rect[] }];
+  updateAnnotation: [{ id: DocumentId; page: number; key: AnnotationKey; color: Rgb }, void];
+  setAnnotationHidden: [{ id: DocumentId; page: number; key: AnnotationKey; hidden: boolean }, void];
+  // Entradas de la vista Anotaciones de las páginas [from, to), por tramos como la búsqueda.
+  annotationList: [{ id: DocumentId; from: number; to: number }, AnnotationEntry[]];
   outline: [{ id: DocumentId }, OutlineItem[]];
   links: [{ id: DocumentId; page: number }, PageLink[]];
   locate: [{ id: DocumentId; dest: Destination }, Place];

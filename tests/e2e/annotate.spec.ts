@@ -47,7 +47,7 @@ test('CA3: Highlight on page 1, incremental save to a copy and reopening', async
       const { engine, docId } = (window as unknown as Harness).__harness;
       return engine.annotations(docId()!, 0);
     });
-    expect(annotations).toEqual([{ subtype: 'Highlight' }]);
+    expect(annotations.map((a) => a.subtype)).toEqual(['Highlight']);
 
     // Lector independiente (pdf.js, solo desarrollo).
     const task = getDocument({

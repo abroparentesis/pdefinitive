@@ -8,18 +8,25 @@ import {
   EngineError,
   rotatedSize,
   ROTATIONS,
+  MARK_SUBTYPES,
   type Annotation,
+  type AnnotationEntry,
+  type AnnotationKey,
   type Area,
+  type CharRange,
   type Clip,
   type Color,
   type Destination,
   type DocumentId,
+  type EditableSubtype,
   type LinkTarget,
+  type NewMark,
   type OpenDocument,
   type OutlineItem,
   type PageLink,
   type Place,
   type Rect,
+  type Rgb,
   type Rotation,
   type SearchMatch,
   type Size,
@@ -36,7 +43,9 @@ const FPDF_INCREMENTAL = 1;
 const FPDF_NO_INCREMENTAL = 2;
 const FPDF_ANNOT_HIGHLIGHT = 9;
 const FPDFANNOT_COLORTYPE_COLOR = 0;
+const FPDF_ANNOT_FLAG_HIDDEN = 1 << 1;
 const FPDF_ANNOT_FLAG_PRINT = 1 << 2;
+const FPDF_ANNOT_FLAG_NOVIEW = 1 << 5;
 const FILEIDTYPE_PERMANENT = 0;
 const OPAQUE_WHITE = 0xffffffff;
 // Tipos de acción (fpdf_doc.h). JavaScript y las demás que PDFium no conoce son PDFACTION_UNSUPPORTED.
@@ -52,6 +61,13 @@ const MAX_OUTLINE_DEPTH = 64;
 const MAX_LINKS_PER_PAGE = 5_000;
 const MAX_RECTS_PER_MATCH = 64;
 const MAX_TEXT_RUNS_PER_PAGE = 20_000;
+/** Cuadriláteros de una marca: uno por tramo de línea de la selección. */
+const MAX_QUADS_PER_MARK = 2_000;
+const MAX_ANNOTATIONS_PER_PAGE = 5_000;
+const MAX_NAME_LENGTH = 200;
+/** Texto marcado y nota de una entrada de la vista Anotaciones: los 200 primeros caracteres. */
+const MAX_ENTRY_TEXT = 200;
+const cut = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, MAX_ENTRY_TEXT);
 /** Guion de fin de línea que PDFium une a la palabra (text.ts): al copiar, vuelve a ser un guion. */
 // eslint-disable-next-line no-control-regex -- PDFium marca así el guion unido (U+0002 o U+FFFE)
 const JOINED_HYPHEN = /[\ufffe\u0002]/g;
@@ -77,6 +93,18 @@ const SUBTYPES = [
   'FileAttachment', 'Sound', 'Movie', 'Widget', 'Screen', 'PrinterMark', 'TrapNet', 'Watermark',
   'ThreeD', 'RichMedia', 'XFAWidget', 'Redact',
 ] as const; // prettier-ignore
+
+/** Tipos que se seleccionan, se editan y se listan (spec 002). */
+const EDITABLE: ReadonlySet<string> = new Set([...MARK_SUBTYPES, 'Text']);
+
+/** Fecha PDF (`/M`) en UTC: `D:AAAAMMDDHHmmSSZ`. */
+export function pdfDate(date: Date): string {
+  const two = (n: number) => String(n).padStart(2, '0');
+  return (
+    `D:${date.getUTCFullYear()}${two(date.getUTCMonth() + 1)}${two(date.getUTCDate())}` +
+    `${two(date.getUTCHours())}${two(date.getUTCMinutes())}${two(date.getUTCSeconds())}Z`
+  );
+}
 
 /** Nombre del subtipo de anotación de PDFium. Un dato, no un texto: si llega a la interfaz, pasa por
  *  i18n. Un número fuera de la tabla (una versión de PDFium más nueva) queda como `Unknown(n)`. */
@@ -365,19 +393,425 @@ export class Core {
     });
   }
 
+  // --- Anotaciones de la spec 002 (tasks.md, «Anotaciones en el motor») ---
+
+  /**
+   * Anotaciones de una página, en el orden de /Annots, con su identidad, si se editan, su color, sus
+   * cajas en la página mostrada y su nota. Ni las ocultas (`Hidden`, `NoView`) ni los `Popup`.
+   */
   annotations(id: DocumentId, page: number): Annotation[] {
     return this.withPage(id, page, (pagePtr) => {
-      const total = this.m.FPDFPage_GetAnnotCount(pagePtr);
+      const total = Math.min(MAX_ANNOTATIONS_PER_PAGE, this.m.FPDFPage_GetAnnotCount(pagePtr));
+      const names = this.pageNames(pagePtr, total);
       const list: Annotation[] = [];
-      for (let i = 0; i < total; i++) {
-        const annot = this.m.FPDFPage_GetAnnot(pagePtr, i);
-        if (!annot) continue;
-        const subtype = this.m.FPDFAnnot_GetSubtype(annot);
-        this.m.FPDFPage_CloseAnnot(annot);
-        list.push({ subtype: subtypeName(subtype) });
+      const scratch = this.alloc(40);
+      try {
+        for (let i = 0; i < total; i++) {
+          const annot = this.m.FPDFPage_GetAnnot(pagePtr, i);
+          if (!annot) continue;
+          try {
+            const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
+            const flags = this.m.FPDFAnnot_GetFlags(annot);
+            if (subtype === 'Popup' || flags & (FPDF_ANNOT_FLAG_HIDDEN | FPDF_ANNOT_FLAG_NOVIEW)) continue;
+            const key = this.keyOf(annot, names[i], names);
+            list.push({
+              key,
+              subtype,
+              editable: key !== null && EDITABLE.has(subtype),
+              color: this.colorOf(annot, scratch),
+              areas: this.annotAreas(pagePtr, annot, scratch),
+              contents: this.annotString(annot, 'Contents'),
+            });
+          } finally {
+            this.m.FPDFPage_CloseAnnot(annot);
+          }
+        }
+      } finally {
+        this.free(scratch);
       }
       return list;
     });
+  }
+
+  /**
+   * Crea una marca (spec 002, F-09) con su `/NM`: sobre un rango de caracteres (un cuadrilátero por
+   * tramo de línea) o sobre cuadriláteros ya calculados. `/C` con alfa 255 (`/CA` 1), marca `Print`,
+   * `/M` y la `/AP` que genera PDFium (la del resaltado multiplica). Sin `/T`: la app no sabe ni
+   * guarda quién es el usuario. Si algo falla, no queda nada en la página.
+   */
+  createAnnotation(id: DocumentId, page: number, mark: NewMark): { key: AnnotationKey; quads: Rect[] } {
+    const subtype = SUBTYPES.indexOf(mark.subtype);
+    if (!MARK_SUBTYPES.includes(mark.subtype) || subtype < 0)
+      throw new EngineError('operation', `Tipo de marca desconocido: ${String(mark.subtype)}.`);
+    if (typeof mark.name !== 'string' || mark.name === '' || mark.name.length > MAX_NAME_LENGTH)
+      throw new EngineError('operation', 'Una marca necesita un /NM.');
+    this.checkColor(mark.color);
+    return this.withPage(id, page, (pagePtr) => {
+      if (this.findAnnot(pagePtr, `nm:${mark.name}`, false))
+        throw new EngineError('operation', `Ya hay una anotación con el /NM ${mark.name} en la página.`);
+      const quads = mark.quads ?? (mark.chars ? this.charQuads(pagePtr, mark.chars) : []);
+      if (quads.length === 0 || quads.length > MAX_QUADS_PER_MARK)
+        throw new EngineError('operation', 'Una marca necesita al menos un cuadrilátero.');
+      const annot = this.m.EPDFPage_CreateAnnot(pagePtr, subtype);
+      if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
+      const ptr = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
+      try {
+        this.check(
+          this.m.FPDFAnnot_SetColor(
+            annot,
+            FPDFANNOT_COLORTYPE_COLOR,
+            mark.color.r,
+            mark.color.g,
+            mark.color.b,
+            255,
+          ),
+        );
+        const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
+        for (const q of quads) {
+          // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
+          new Float32Array(this.heap().buffer, ptr, 8).set([
+            q.left,
+            q.top,
+            q.right,
+            q.top,
+            q.left,
+            q.bottom,
+            q.right,
+            q.bottom,
+          ]);
+          this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, ptr));
+          bounds.left = Math.min(bounds.left, q.left);
+          bounds.bottom = Math.min(bounds.bottom, q.bottom);
+          bounds.right = Math.max(bounds.right, q.right);
+          bounds.top = Math.max(bounds.top, q.top);
+        }
+        new Float32Array(this.heap().buffer, ptr, 4).set([
+          bounds.left,
+          bounds.top,
+          bounds.right,
+          bounds.bottom,
+        ]);
+        this.check(this.m.FPDFAnnot_SetRect(annot, ptr));
+        this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
+        this.setAnnotString(annot, 'NM', mark.name);
+        this.setAnnotString(annot, 'M', pdfDate(new Date()));
+        this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+      } catch (error) {
+        const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, annot);
+        if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
+        throw error;
+      } finally {
+        this.free(ptr);
+        this.m.FPDFPage_CloseAnnot(annot);
+      }
+      return { key: `nm:${mark.name}`, quads };
+    });
+  }
+
+  /** Cambia el color de una marca: `/C`, `/M` y su `/AP`, generada de nuevo (también la de una que
+   *  traía el fichero). Una nota suelta no cambia de color (spec 002, F-10). */
+  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, color: Rgb): void {
+    this.checkColor(color);
+    this.withPage(id, page, (pagePtr) => {
+      const annot = this.findAnnot(pagePtr, key, true);
+      try {
+        const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
+        if (!(MARK_SUBTYPES as readonly string[]).includes(subtype))
+          throw new EngineError('operation', `El color de una anotación ${subtype} no se edita.`);
+        // FPDFAnnot_SetColor no vale con una /AP ya hecha; EPDFAnnot_SetColor sí, y deja /CA como esté.
+        this.check(this.m.EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b));
+        this.setAnnotString(annot, 'M', pdfDate(new Date()));
+        this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+      } finally {
+        this.m.FPDFPage_CloseAnnot(annot);
+      }
+    });
+  }
+
+  /** Oculta o muestra una anotación (marca `Hidden`): el documento de la vista no borra nunca, así los
+   *  números de objeto no cambian y deshacer un borrado no crea nada (tasks.md). */
+  setAnnotationHidden(id: DocumentId, page: number, key: AnnotationKey, hidden: boolean): void {
+    this.withPage(id, page, (pagePtr) => {
+      const annot = this.findAnnot(pagePtr, key, true);
+      try {
+        const flags = this.m.FPDFAnnot_GetFlags(annot);
+        const next = hidden ? flags | FPDF_ANNOT_FLAG_HIDDEN : flags & ~FPDF_ANNOT_FLAG_HIDDEN;
+        if (next !== flags) this.check(this.m.FPDFAnnot_SetFlags(annot, next));
+      } finally {
+        this.m.FPDFPage_CloseAnnot(annot);
+      }
+    });
+  }
+
+  /**
+   * Entradas de la vista Anotaciones de las páginas [from, to): las editables, en orden de página y
+   * de posición, con el texto marcado y el comienzo de la nota. Como la búsqueda, sobre el fichero tal
+   * como está guardado, en un documento aparte cerrado al acabar el tramo: el de la vista no carga
+   * esas páginas, y sus cambios (que la interfaz ya conoce) no salen aquí.
+   */
+  annotationList(id: DocumentId, from: number, to: number): AnnotationEntry[] {
+    const entry = this.entry(id);
+    const total = this.m.FPDF_GetPageCount(entry.doc);
+    const [first, last] = [Math.max(0, from), Math.min(total, to)];
+    const list: AnnotationEntry[] = [];
+    if (first >= last) return list;
+    this.withFileDocument(entry, 'listar las anotaciones', (doc) => {
+      const scratch = this.alloc(40);
+      try {
+        for (let page = first; page < last; page++) {
+          this.withDocPage(doc, page, (pagePtr) => {
+            const count = Math.min(MAX_ANNOTATIONS_PER_PAGE, this.m.FPDFPage_GetAnnotCount(pagePtr));
+            if (count <= 0) return;
+            const names = this.pageNames(pagePtr, count);
+            const entries: AnnotationEntry[] = [];
+            let textPage = 0;
+            try {
+              for (let i = 0; i < count; i++) {
+                const annot = this.m.FPDFPage_GetAnnot(pagePtr, i);
+                if (!annot) continue;
+                try {
+                  const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
+                  const flags = this.m.FPDFAnnot_GetFlags(annot);
+                  if (!EDITABLE.has(subtype) || flags & (FPDF_ANNOT_FLAG_HIDDEN | FPDF_ANNOT_FLAG_NOVIEW))
+                    continue;
+                  const key = this.keyOf(annot, names[i], names);
+                  if (key === null) continue;
+                  const areas = this.annotAreas(pagePtr, annot, scratch);
+                  let text = '';
+                  if (subtype !== 'Text') {
+                    textPage ||= this.m.FPDFText_LoadPage(pagePtr);
+                    if (textPage) text = this.markedText(textPage, annot, scratch);
+                  }
+                  entries.push({
+                    key,
+                    subtype: subtype as EditableSubtype,
+                    page,
+                    color: this.colorOf(annot, scratch),
+                    top: Math.min(...areas.map((a) => a.top), 1),
+                    left: Math.min(...areas.map((a) => a.left), 1),
+                    text: cut(text),
+                    contents: cut(this.annotString(annot, 'Contents')),
+                  });
+                } finally {
+                  this.m.FPDFPage_CloseAnnot(annot);
+                }
+              }
+            } finally {
+              if (textPage) this.m.FPDFText_ClosePage(textPage);
+            }
+            entries.sort((a, b) => a.top - b.top || a.left - b.left);
+            list.push(...entries);
+          });
+        }
+      } finally {
+        this.free(scratch);
+      }
+    });
+    return list;
+  }
+
+  /** El texto bajo los cuadriláteros de una marca, en una línea. `scratch`: 32 bytes. */
+  private markedText(textPage: number, annot: number, scratch: number): string {
+    const quads = Math.min(MAX_QUADS_PER_MARK, this.m.FPDFAnnot_CountAttachmentPoints(annot));
+    const parts: string[] = [];
+    for (let k = 0; k < quads && parts.join(' ').length <= MAX_ENTRY_TEXT; k++) {
+      if (!this.m.FPDFAnnot_GetAttachmentPoints(annot, k, scratch)) continue;
+      const q = new Float32Array(this.heap().buffer, scratch, 8);
+      const xs = [q[0], q[2], q[4], q[6]];
+      const ys = [q[1], q[3], q[5], q[7]];
+      parts.push(
+        this.boundedText(
+          textPage,
+          Math.min(...xs),
+          Math.max(...ys),
+          Math.max(...xs),
+          Math.min(...ys),
+        ).replace(JOINED_HYPHEN, '-'),
+      );
+    }
+    return parts.join(' ');
+  }
+
+  /**
+   * Abre aparte el fichero tal como está guardado (con su contraseña) y lo cierra al acabar: lo que
+   * PDFium lee de cada página se queda en su documento hasta cerrarlo. Leído en el de la vista,
+   * quedaría repartido por la memoria del motor, que no se devuelve (tasks.md de la 001).
+   */
+  private withFileDocument<T>(entry: OpenEntry, what: string, fn: (doc: number) => T): T {
+    const doc = this.m.FPDF_LoadMemDocument(entry.data, entry.size, entry.password);
+    if (!doc) throw new EngineError('operation', `PDFium no pudo abrir el documento para ${what}.`);
+    try {
+      return fn(doc);
+    } finally {
+      this.m.FPDF_CloseDocument(doc);
+    }
+  }
+
+  /** `/NM` de cada anotación de la página, por índice. */
+  private pageNames(pagePtr: number, total: number): string[] {
+    const names: string[] = [];
+    for (let i = 0; i < total; i++) {
+      const annot = this.m.FPDFPage_GetAnnot(pagePtr, i);
+      if (!annot) {
+        names.push('');
+        continue;
+      }
+      names.push(this.annotString(annot, 'NM'));
+      this.m.FPDFPage_CloseAnnot(annot);
+    }
+    return names;
+  }
+
+  /** Identidad: el `/NM` si es único en la página; si no, el número de objeto; si tampoco, ninguna. */
+  private keyOf(annot: number, name: string, names: readonly string[]): AnnotationKey | null {
+    if (name !== '' && names.indexOf(name) === names.lastIndexOf(name)) return `nm:${name}`;
+    const object = this.m.EPDFAnnot_GetObjectNumber(annot);
+    return object > 0 ? `obj:${object}` : null;
+  }
+
+  /** La anotación de esa identidad (hay que cerrarla), o 0 si `required` es falso y no está. */
+  private findAnnot(pagePtr: number, key: AnnotationKey, required: boolean): number {
+    let annot = 0;
+    if (key.startsWith('nm:') && key.length > 3) {
+      const name = this.wide(key.slice(3));
+      try {
+        annot = this.m.EPDFPage_GetAnnotByName(pagePtr, name);
+      } finally {
+        this.free(name);
+      }
+    } else if (/^obj:\d+$/.test(key)) {
+      annot = this.m.EPDFPage_GetAnnotByObjectNumber(pagePtr, Number(key.slice(4)));
+    }
+    if (!annot && required)
+      throw new EngineError('operation', `No hay ninguna anotación ${key} en la página.`);
+    return annot;
+  }
+
+  /** Cuadriláteros de un rango de caracteres: uno por tramo de línea, en el espacio de usuario. */
+  private charQuads(pagePtr: number, { start, count }: CharRange): Rect[] {
+    return this.withTextPage(pagePtr, (textPage) => {
+      const total = this.m.FPDFText_CountChars(textPage);
+      if (
+        !Number.isInteger(start) ||
+        !Number.isInteger(count) ||
+        start < 0 ||
+        count < 1 ||
+        start + count > total
+      )
+        throw new EngineError('operation', `Caracteres fuera de la página: ${start}+${count} de ${total}.`);
+      // Cajas holgadas (avance, ascendente y descendente de la fuente), como las de cualquier lector:
+      // la ajustada al glifo deja fuera el margen de la letra (la «E» empieza 1,2 pt después de su
+      // origen) y cambia de alto con cada letra. Línea nueva: el centro vertical se aparta del del
+      // tramo más de media altura, o la letra vuelve atrás.
+      const scratch = this.alloc(16);
+      try {
+        const quads: Rect[] = [];
+        let current: Rect | null = null;
+        const middle = (r: Rect) => (r.top + r.bottom) / 2;
+        const half = (r: Rect) => (r.top - r.bottom) / 2;
+        for (let i = start; i < start + count; i++) {
+          if (this.m.FPDFText_IsGenerated(textPage, i) === 1) continue;
+          if (!this.m.FPDFText_GetLooseCharBox(textPage, i, scratch)) continue;
+          const [left, top, right, bottom] = new Float32Array(this.heap().buffer, scratch, 4);
+          if (!(right > left && top > bottom)) continue;
+          const box: Rect = { left, top, right, bottom };
+          const sameLine =
+            current !== null &&
+            Math.abs(middle(box) - middle(current)) <= Math.min(half(box), half(current)) &&
+            box.left >= current.left - 1;
+          if (current && sameLine) {
+            current.left = Math.min(current.left, box.left);
+            current.right = Math.max(current.right, box.right);
+            current.bottom = Math.min(current.bottom, box.bottom);
+            current.top = Math.max(current.top, box.top);
+          } else {
+            if (quads.length >= MAX_QUADS_PER_MARK) break;
+            current = box;
+            quads.push(current);
+          }
+        }
+        return quads;
+      } finally {
+        this.free(scratch);
+      }
+    });
+  }
+
+  /** Cajas de una anotación en la página mostrada: sus cuadriláteros o su rectángulo. `scratch`: 40
+   *  bytes. */
+  private annotAreas(pagePtr: number, annot: number, scratch: number): Area[] {
+    const areas: Area[] = [];
+    const quads = Math.min(MAX_QUADS_PER_MARK, this.m.FPDFAnnot_CountAttachmentPoints(annot));
+    for (let k = 0; k < quads; k++) {
+      if (!this.m.FPDFAnnot_GetAttachmentPoints(annot, k, scratch)) continue;
+      const q = new Float32Array(this.heap().buffer, scratch, 8);
+      const xs = [q[0], q[2], q[4], q[6]];
+      const ys = [q[1], q[3], q[5], q[7]];
+      const r = {
+        left: Math.min(...xs),
+        right: Math.max(...xs),
+        bottom: Math.min(...ys),
+        top: Math.max(...ys),
+      };
+      areas.push(this.areaOf(pagePtr, scratch + 32, r));
+    }
+    if (areas.length > 0) return areas;
+    if (!this.m.FPDFAnnot_GetRect(annot, scratch)) return areas;
+    const [left, top, right, bottom] = new Float32Array(this.heap().buffer, scratch, 4);
+    areas.push(
+      this.areaOf(pagePtr, scratch + 32, {
+        left: Math.min(left, right),
+        right: Math.max(left, right),
+        bottom: Math.min(top, bottom),
+        top: Math.max(top, bottom),
+      }),
+    );
+    return areas;
+  }
+
+  /** `/C` de una anotación, o `null`. FPDFAnnot_GetColor no lo lee si hay una /AP; EPDFAnnot_GetColor
+   *  sí. `scratch`: 12 bytes. */
+  private colorOf(annot: number, scratch: number): Rgb | null {
+    if (!this.m.EPDFAnnot_GetColor(annot, FPDFANNOT_COLORTYPE_COLOR, scratch, scratch + 4, scratch + 8))
+      return null;
+    const [r, g, b] = new Uint32Array(this.heap().buffer, scratch, 3);
+    return { r, g, b };
+  }
+
+  /** Valor de texto de una clave de la anotación (`/NM`, `/Contents`…), o '' si no lo tiene. */
+  private annotString(annot: number, key: string): string {
+    const bytes = this.m.FPDFAnnot_GetStringValue(annot, key, 0, 0);
+    if (bytes <= 2) return '';
+    const ptr = this.alloc(bytes);
+    try {
+      this.m.FPDFAnnot_GetStringValue(annot, key, ptr, bytes);
+      return utf16.decode(this.heap().subarray(ptr, ptr + bytes - 2));
+    } finally {
+      this.free(ptr);
+    }
+  }
+
+  private setAnnotString(annot: number, key: string, value: string): void {
+    const ptr = this.wide(value);
+    try {
+      this.check(this.m.FPDFAnnot_SetStringValue(annot, key, ptr));
+    } finally {
+      this.free(ptr);
+    }
+  }
+
+  /** Cadena UTF-16LE terminada en NUL en la memoria del motor (FPDF_WIDESTRING); hay que liberarla. */
+  private wide(text: string): number {
+    const ptr = this.alloc((text.length + 1) * 2);
+    const view = new Uint16Array(this.heap().buffer, ptr, text.length + 1);
+    for (let i = 0; i < text.length; i++) view[i] = text.charCodeAt(i);
+    view[text.length] = 0;
+    return ptr;
+  }
+
+  private checkColor(color: Rgb): void {
+    const ok = [color?.r, color?.g, color?.b].every((c) => Number.isInteger(c) && c >= 0 && c <= 255);
+    if (!ok) throw new EngineError('operation', 'Color de anotación no válido.');
   }
 
   /** Árbol de marcadores (/Outlines), con el destino de cada uno si lo tiene. */
@@ -633,8 +1067,17 @@ export class Core {
     // página (diccionarios, flujos, fuentes) se queda en su documento hasta cerrarlo. Leído en el de
     // la vista, quedaría repartido por la memoria del motor, que no se devuelve, y el siguiente mapa
     // de bits grande ya no cabría: en alta densidad, 33 MB más para siempre (tasks.md).
-    const doc = this.m.FPDF_LoadMemDocument(entry.data, entry.size, entry.password);
-    if (!doc) throw new EngineError('operation', 'PDFium no pudo abrir el documento para buscar.');
+    this.withFileDocument(entry, 'buscar', (doc) => this.searchPages(doc, pages, q, cache, matches));
+    return matches;
+  }
+
+  private searchPages(
+    doc: number,
+    pages: number[],
+    q: string,
+    cache: Map<number, string>,
+    matches: SearchMatch[],
+  ) {
     const scratch = this.alloc(40);
     try {
       for (const page of pages) {
@@ -654,9 +1097,7 @@ export class Core {
       }
     } finally {
       this.free(scratch);
-      this.m.FPDF_CloseDocument(doc);
     }
-    return matches;
   }
 
   /** Trozos de texto de una página en orden de lectura, con su caja en la página mostrada, para la
@@ -670,11 +1111,22 @@ export class Core {
         const scratch = this.alloc(40);
         try {
           const n = Math.min(MAX_TEXT_RUNS_PER_PAGE, this.m.FPDFText_CountRects(textPage, 0, count));
+          const rects: (Rect | null)[] = [];
+          for (let k = 0; k < n; k++) {
+            if (!this.m.FPDFText_GetRect(textPage, k, scratch, scratch + 8, scratch + 16, scratch + 24)) {
+              rects.push(null);
+              continue;
+            }
+            const [left, top, right, bottom] = new Float64Array(this.heap().buffer, scratch, 4);
+            rects.push({ left, top, right, bottom });
+          }
+          const ranges = this.rectChars(textPage, scratch, rects, count);
           let previous: Area | null = null;
           for (let k = 0; k < n; k++) {
-            if (!this.m.FPDFText_GetRect(textPage, k, scratch, scratch + 8, scratch + 16, scratch + 24))
-              continue;
-            const [left, top, right, bottom] = new Float64Array(this.heap().buffer, scratch, 4);
+            const rect = rects[k];
+            const range = ranges[k];
+            if (!rect || !range) continue;
+            const { left, top, right, bottom } = rect;
             const text = this.boundedText(textPage, left, top, right, bottom)
               .replace(JOINED_HYPHEN, '-')
               .replace(/[\r\n]+/g, ' ')
@@ -687,7 +1139,7 @@ export class Core {
             const newline =
               previous === null ||
               Math.abs(middle(area) - middle(previous)) > Math.min(half(area), half(previous));
-            runs.push({ text, area, newline });
+            runs.push({ text, area, newline, start: range.start, count: range.count });
             previous = area;
           }
         } finally {
@@ -696,6 +1148,46 @@ export class Core {
         return runs;
       }),
     );
+  }
+
+  /**
+   * Caracteres de cada rectángulo de `FPDFText_CountRects(0, count)` (spec 002: la selección se
+   * traduce a caracteres). PDFium arma los rectángulos recorriendo los caracteres en orden, así que se
+   * recorren igual: cada carácter cuyo centro cae en el rectángulo actual (o en uno de los tres
+   * siguientes) es suyo. Los generados (espacios y saltos sin caja) quedan entre el primero y el
+   * último del rectángulo. `scratch`: 32 bytes.
+   */
+  private rectChars(textPage: number, scratch: number, rects: readonly (Rect | null)[], count: number) {
+    const ranges: ({ start: number; count: number } | null)[] = rects.map(() => null);
+    const SLACK = 0.5;
+    const inside = (r: Rect | null, x: number, y: number) =>
+      r !== null &&
+      x >= r.left - SLACK &&
+      x <= r.right + SLACK &&
+      y >= r.bottom - SLACK &&
+      y <= r.top + SLACK;
+    let k = 0;
+    for (let i = 0; i < count && k < rects.length; i++) {
+      // FPDFText_GetCharBox: left, right, bottom, top.
+      if (!this.m.FPDFText_GetCharBox(textPage, i, scratch, scratch + 8, scratch + 16, scratch + 24))
+        continue;
+      const [left, right, bottom, top] = new Float64Array(this.heap().buffer, scratch, 4);
+      if (right <= left && top <= bottom) continue; // sin caja: generado
+      const [x, y] = [(left + right) / 2, (bottom + top) / 2];
+      let at = -1;
+      for (let j = k; j < Math.min(rects.length, k + 4); j++) {
+        if (inside(rects[j], x, y)) {
+          at = j;
+          break;
+        }
+      }
+      if (at < 0) continue;
+      k = at;
+      const range = ranges[at];
+      if (range) range.count = i - range.start + 1;
+      else ranges[at] = { start: i, count: 1 };
+    }
+    return ranges;
   }
 
   private boundedText(textPage: number, left: number, top: number, right: number, bottom: number): string {

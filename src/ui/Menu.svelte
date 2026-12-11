@@ -16,6 +16,11 @@
     ontheme,
     oninvert,
     canClose,
+    editKeys,
+    canUndo = false,
+    canRedo = false,
+    onundo,
+    onredo,
     onshow,
     onopen,
     onrecent,
@@ -38,6 +43,13 @@
     oninvert: () => void;
     /** Hay un documento abierto: la vista y cerrar pestaña se pueden usar. */
     canClose: boolean;
+    /** Atajos de Deshacer y Rehacer (spec 002, P1). */
+    editKeys: { undo: KeyLabel; redo: KeyLabel };
+    /** Hay algo que deshacer o rehacer en la pestaña activa: si no, la entrada va desactivada. */
+    canUndo?: boolean;
+    canRedo?: boolean;
+    onundo: () => void;
+    onredo: () => void;
     /** El menú se va a abrir: momento de refrescar los recientes. */
     onshow: () => void;
     onopen: () => void;
@@ -199,6 +211,26 @@
           </div>
         {/if}
       </div>
+      <div role="separator"></div>
+      <!-- Deshacer y Rehacer (spec 002, «Aspecto»); Añadir nota entra en este grupo en el tramo 2. -->
+      <button
+        type="button"
+        role="menuitem"
+        aria-keyshortcuts={editKeys.undo.aria}
+        disabled={!canUndo}
+        onclick={() => run(onundo)}
+      >
+        <span>{t('menu.undo')}</span><kbd>{editKeys.undo.text}</kbd>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        aria-keyshortcuts={editKeys.redo.aria}
+        disabled={!canRedo}
+        onclick={() => run(onredo)}
+      >
+        <span>{t('menu.redo')}</span><kbd>{editKeys.redo.text}</kbd>
+      </button>
       <div role="separator"></div>
       <button
         type="button"

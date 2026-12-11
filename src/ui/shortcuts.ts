@@ -8,10 +8,26 @@ export type ShortcutPlatform = 'desktop' | 'web';
 
 /** Dónde actúa un atajo:
  *  - `app`: en toda la app, salvo con un diálogo modal abierto;
+ *  - `outsideField`: igual, salvo en un campo de texto, donde manda el del campo (deshacer, H2);
  *  - `reader`: solo con el foco en el área de lectura (atajos de una tecla, WCAG 2.1.4);
+ *  - `marks`: en el área de lectura y en la vista Anotaciones (una tecla, spec 002);
  *  - `search`: en el campo de búsqueda;
  *  - `selection`: con texto seleccionado (el copiar nativo). */
-export type Scope = 'app' | 'reader' | 'search' | 'selection';
+export type Scope = 'app' | 'outsideField' | 'reader' | 'marks' | 'search' | 'selection';
+
+/** Dónde está el foco cuando llega la tecla: fuera de todo lo demás (`app`), el área de lectura, la
+ *  vista Anotaciones, el campo de búsqueda u otro campo de texto (el editor de nota). */
+export type Where = 'app' | 'reader' | 'annotations' | 'search' | 'field';
+
+/** Lo que tiene que haber seleccionado para que actúe una tecla de marcar (spec 002): texto, una
+ *  anotación, o cualquiera de las dos. */
+export type Requires = 'text' | 'annotation' | 'either';
+
+/** Qué hay seleccionado en la pestaña activa. */
+export interface Selected {
+  text: boolean;
+  annotation: boolean;
+}
 
 /** Combinación de teclas. `key` es `KeyboardEvent.key` en minúsculas. */
 export interface Combo {
@@ -43,21 +59,43 @@ export const ACTIONS = [
   'toggleTheme',
   'invertPages',
   'copy',
+  // H2 (spec 002).
+  'save',
+  'saveAs',
+  'undo',
+  'redo',
+  'highlight',
+  'underline',
+  'strikeOut',
+  'note',
+  'colorYellow',
+  'colorGreen',
+  'colorBlue',
+  'colorPink',
+  'colorRed',
+  'deleteAnnotation',
+  'addNote',
 ] as const;
 export type Action = (typeof ACTIONS)[number];
+
+/** Las acciones de color, en el orden de las teclas 1 a 5 y de MARK_COLORS (tokens.ts). */
+export const MARK_ACTIONS = ['colorYellow', 'colorGreen', 'colorBlue', 'colorPink', 'colorRed'] as const;
 
 export interface Shortcut {
   action: Action;
   scope: Scope;
   desktop: Combo[];
   web: Combo[];
+  /** Solo con algo seleccionado (las teclas de marcar). */
+  requires?: Requires;
 }
 
-const same = (action: Action, scope: Scope, combos: Combo[]): Shortcut => ({
+const same = (action: Action, scope: Scope, combos: Combo[], requires?: Requires): Shortcut => ({
   action,
   scope,
   desktop: combos,
   web: combos,
+  ...(requires ? { requires } : {}),
 });
 
 export const SHORTCUTS: readonly Shortcut[] = [
@@ -95,6 +133,21 @@ export const SHORTCUTS: readonly Shortcut[] = [
   same('toggleTheme', 'reader', [{ key: 't' }]),
   same('invertPages', 'reader', [{ key: 'i' }]),
   same('copy', 'selection', [{ key: 'c', ctrl: true }]),
+  // H2 (spec 002, tasks.md, «Atajos»): iguales en el escritorio y en la web.
+  same('save', 'app', [{ key: 's', ctrl: true }]),
+  same('saveAs', 'app', [{ key: 's', ctrl: true, shift: true }]),
+  same('undo', 'outsideField', [{ key: 'z', ctrl: true }]),
+  same('redo', 'outsideField', [
+    { key: 'y', ctrl: true },
+    { key: 'z', ctrl: true, shift: true },
+  ]),
+  same('highlight', 'reader', [{ key: 'h' }], 'text'),
+  same('underline', 'reader', [{ key: 'u' }], 'text'),
+  same('strikeOut', 'reader', [{ key: 'x' }], 'text'),
+  same('note', 'marks', [{ key: 'n' }], 'either'),
+  ...MARK_ACTIONS.map((action, k) => same(action, 'marks', [{ key: String(k + 1) }], 'either')),
+  same('deleteAnnotation', 'marks', [{ key: 'delete' }], 'annotation'),
+  same('addNote', 'reader', [{ key: 'n', shift: true }]),
 ];
 
 /** Identificador estable de una combinación, para comparar: `ctrl+shift+tab`. */
@@ -121,8 +174,8 @@ const COMMON_RESERVED = [
   // Otras funciones del navegador.
   'ctrl+d', 'ctrl+shift+d', 'ctrl+l', 'alt+d', 'ctrl+k', 'ctrl+e', 'ctrl+h', 'ctrl+j', 'ctrl+u',
   'ctrl+shift+b', 'ctrl+shift+delete',
-  // Funcionalidades futuras: imprimir (F-15), guardar (F-11), deshacer y rehacer (H2).
-  'ctrl+p', 'ctrl+s', 'ctrl+z', 'ctrl+y', 'ctrl+shift+z',
+  // Funcionalidades futuras: imprimir (F-15). Guardar, deshacer y rehacer ya los usa H2.
+  'ctrl+p',
   // Herramientas de desarrollo.
   'ctrl+shift+i', 'ctrl+shift+j', 'ctrl+shift+c', 'ctrl+shift+k', 'ctrl+shift+m', 'ctrl+shift+e',
   // Sistema operativo (Ctrl+Shift+U: entrada Unicode de GTK).
@@ -150,18 +203,44 @@ function matches(combo: Combo, event: KeyEventLike, mac: boolean): boolean {
   );
 }
 
-/** Acción de un evento de teclado en el ámbito `where`, o `null`. Los atajos de toda la app valen
- *  también en el área de lectura y en el campo de búsqueda. */
+/** El ámbito `scope` incluye el sitio `where`. */
+function inScope(scope: Scope, where: Where): boolean {
+  switch (scope) {
+    case 'app':
+      return true;
+    case 'outsideField':
+      return where !== 'search' && where !== 'field';
+    case 'marks':
+      return where === 'reader' || where === 'annotations';
+    case 'selection':
+      return false;
+    default:
+      return scope === where;
+  }
+}
+
+function satisfied(requires: Requires | undefined, selected: Selected): boolean {
+  if (requires === 'text') return selected.text;
+  if (requires === 'annotation') return selected.annotation;
+  if (requires === 'either') return selected.text || selected.annotation;
+  return true;
+}
+
+const NOTHING: Selected = { text: false, annotation: false };
+
+/** Acción de un evento de teclado con el foco en `where`, o `null`. Los atajos de toda la app valen
+ *  también en el área de lectura y en los campos; las teclas de marcar, solo con `state` (lo
+ *  seleccionado) como piden. */
 export function matchShortcut(
   event: KeyEventLike,
   platform: ShortcutPlatform,
-  where: Exclude<Scope, 'selection'>,
-  { mac = false }: { mac?: boolean } = {},
+  where: Where,
+  { mac = false, state = NOTHING }: { mac?: boolean; state?: Selected } = {},
 ): Action | null {
   for (const s of SHORTCUTS) {
+    if (!satisfied(s.requires, state)) continue;
     for (const combo of s[platform]) {
-      const scope = combo.scope ?? s.scope;
-      if (scope === 'selection' || (scope !== 'app' && scope !== where)) continue;
+      if (!inScope(combo.scope ?? s.scope, where)) continue;
       if (matches(combo, event, mac)) return s.action;
     }
   }
@@ -179,6 +258,7 @@ const ARIA_KEYS: Readonly<Record<string, string>> = {
   pageup: 'PageUp',
   enter: 'Enter',
   escape: 'Escape',
+  delete: 'Delete',
   '+': 'Plus', // el + separa las teclas en aria-keyshortcuts
 };
 

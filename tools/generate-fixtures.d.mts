@@ -13,5 +13,17 @@ export const TEXT_LINES: readonly (readonly (readonly [number, string])[])[];
 export const KNOWN_LINE: string;
 /** Apariciones de cada consulta en texto.pdf (CA8). */
 export const TEXT_COUNTS: Readonly<{ busqueda: number; año: number; ano: number; pinguino: number }>;
+/** Texto y anotaciones «de otro lector» de anotado.pdf (spec 002, CA6). */
+export const ANNOTATED: Readonly<{
+  author: string;
+  lines: readonly (readonly (readonly [number, string])[])[];
+  names: Readonly<{ highlight: string; underline: string }>;
+  colors: Readonly<Record<'highlight' | 'underline' | 'strikeOut' | 'note', [number, number, number]>>;
+  note: string;
+  freeText: string;
+  noteRect: readonly [number, number, number, number];
+  popupRect: readonly [number, number, number, number];
+  freeTextRect: readonly [number, number, number, number];
+}>;
 /** Bytes de cada fixture, por nombre, sin escribir nada en disco. */
 export function buildFixtures(): Promise<Record<string, Uint8Array>>;

@@ -5,6 +5,7 @@ import { beforeAll, describe, expect, test } from 'vitest';
 import { init } from '@embedpdf/pdfium';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
+  ANNOTATED,
   FIXED_IDS,
   FIXTURE_PASSWORD,
   INDEX_XYZ_TOP,
@@ -126,6 +127,15 @@ describe('engine core', () => {
     expect(subtypeName(99)).toBe('Unknown(99)');
   });
 
+  test('anotado.pdf: PDFium reads the other reader’s annotations of both pages (T-01)', () => {
+    const { id } = core.open(readFixture('anotado.pdf'));
+    const subtypes = (page: number) => core.annotations(id, page).map((a) => a.subtype);
+    expect(subtypes(0)).toEqual(['Highlight', 'Underline', 'StrikeOut', 'FreeText', 'Link']);
+    // El Popup es parte de su nota: no sale aparte.
+    expect(subtypes(1)).toEqual(['Text']);
+    core.close(id);
+  });
+
   test('page and document errors', () => {
     const { id } = core.open(readFixture('varias-paginas.pdf'));
     expect(codeOf(() => core.render(id, 12, 1))).toBe('page');
@@ -151,7 +161,7 @@ describe('engine core', () => {
     expect(appended).toContain('/AP');
 
     const reopened = core.open(saved);
-    expect(core.annotations(reopened.id, 0)).toEqual([{ subtype: 'Highlight' }]);
+    expect(core.annotations(reopened.id, 0).map((a) => a.subtype)).toEqual(['Highlight']);
     expect(core.annotations(reopened.id, 1)).toEqual([]);
     // La apariencia generada se pinta: un punto del cuadro sin texto sale amarillo; uno fuera, blanco.
     const bitmap = core.render(reopened.id, 0, 1);
@@ -498,6 +508,346 @@ describe('engine core', () => {
     expect(pageCount).toBeGreaterThanOrEqual(1000);
     expect(sizes).toHaveLength(pageCount);
     expect(ms).toBeLessThan(2000);
+    core.close(id);
+  });
+});
+
+// --- Spec 002: marcas en el motor (T-04) ---
+
+describe('marks in the engine (spec 002, T-04)', () => {
+  const MARK = { yellow: '#FFD400', green: '#8EDE6B', blue: '#5CACFF', pink: '#FF8FCA', red: '#E5484D' };
+  const rgb = (hex: string) => ({
+    r: parseInt(hex.slice(1, 3), 16),
+    g: parseInt(hex.slice(3, 5), 16),
+    b: parseInt(hex.slice(5, 7), 16),
+  });
+  const bytesOf = (hex: string) => Object.values(rgb(hex));
+  let names = 0;
+  const newName = () => `pdefinitive-prueba-${++names}`;
+  const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
+
+  async function readWithPdfjs(bytes: Uint8Array, pageNumber: number) {
+    const task = getDocument({ data: bytes.slice(), standardFontDataUrl: PDFJS_FONTS });
+    try {
+      return await (await (await task.promise).getPage(pageNumber)).getAnnotations();
+    } finally {
+      await task.destroy();
+    }
+  }
+
+  /** Ancho de la línea conocida según pdf.js: el lector independiente da las cajas del texto. */
+  async function knownLineBox() {
+    const task = getDocument({ data: readFixture('texto.pdf'), standardFontDataUrl: PDFJS_FONTS });
+    try {
+      const { items } = await (await (await task.promise).getPage(1)).getTextContent();
+      const item = items.find((i) => 'str' in i && i.str === KNOWN_LINE) as {
+        transform: number[];
+        width: number;
+      };
+      return { left: item.transform[4], right: item.transform[4] + item.width, baseline: item.transform[5] };
+    } finally {
+      await task.destroy();
+    }
+  }
+
+  /** Color de un píxel de la página 1 pintada a escala 1, en un punto del espacio de usuario. */
+  function pixelAt(id: number, x: number, y: number): number[] {
+    const bitmap = core.render(id, 0, 1);
+    const i = (Math.round(bitmap.height - y) * bitmap.width + Math.round(x)) * 4;
+    return Array.from(bitmap.pixels.subarray(i, i + 3));
+  }
+
+  test('text runs carry their PDFium characters, in order and without overlapping', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const runs = core.textRuns(id, 0);
+    const known = runs.find((r) => r.text === KNOWN_LINE)!;
+    expect(known.count).toBe(KNOWN_LINE.length);
+    for (let k = 1; k < runs.length; k++)
+      expect(runs[k].start, runs[k].text).toBeGreaterThanOrEqual(runs[k - 1].start + runs[k - 1].count);
+    core.close(id);
+  });
+
+  test('each mark on the known line: one quad on its boxes (±1 pt), exact /C, /CA 1, /NM, /M, /AP, no /T; the highlight multiplies', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const known = core.textRuns(id, 0).find((r) => r.text === KNOWN_LINE)!;
+    const chars = { start: known.start, count: known.count };
+    const marks = [
+      { subtype: 'Highlight', hex: MARK.yellow },
+      { subtype: 'Underline', hex: MARK.blue },
+      { subtype: 'StrikeOut', hex: MARK.red },
+    ] as const;
+    const created = marks.map(({ subtype, hex }) =>
+      core.createAnnotation(id, 0, { subtype, name: newName(), color: rgb(hex), chars }),
+    );
+    for (const c of created) expect(c.quads).toHaveLength(1);
+    expect(new Set(created.map((c) => c.key)).size).toBe(3);
+    const saved = core.save(id, true);
+    core.close(id);
+
+    const box = await knownLineBox();
+    const annots = await readWithPdfjs(saved, 1);
+    expect(annots.map((a) => a.subtype)).toEqual(['Highlight', 'Underline', 'StrikeOut']);
+    annots.forEach((a, k) => {
+      const q = Array.from(a.quadPoints as Float32Array);
+      expect(q, a.subtype).toHaveLength(8); // un cuadrilátero: una línea
+      const [left, right] = [Math.min(q[0], q[4]), Math.max(q[2], q[6])];
+      const [bottom, top] = [Math.min(q[5], q[7]), Math.max(q[1], q[3])];
+      expect(Math.abs(left - box.left), `${a.subtype} izquierda`).toBeLessThanOrEqual(1);
+      expect(Math.abs(right - box.right), `${a.subtype} derecha`).toBeLessThanOrEqual(1);
+      // Helvetica 14: de los descendentes (≈ −3 pt) a lo alto de las tildes (≈ +13 pt).
+      expect(bottom).toBeGreaterThanOrEqual(box.baseline - 4);
+      expect(bottom).toBeLessThan(box.baseline);
+      expect(top).toBeGreaterThan(box.baseline + 9);
+      expect(top).toBeLessThanOrEqual(box.baseline + 14);
+      expect([...a.color], a.subtype).toEqual(bytesOf(marks[k].hex));
+      expect(a.hasAppearance).toBe(true);
+      expect(a.titleObj.str).toBe('');
+      expect(a.modificationDate).toMatch(/^D:\d{14}Z$/);
+    });
+    const appended = latin1(saved.subarray(original.length));
+    expect(appended).not.toMatch(/\/T[\s(<]/); // sin autor (spec 002, F-10)
+    for (const c of created) expect(appended).toContain(`/NM(${c.key.slice(3)})`);
+    expect(appended.match(/\/BM\/Multiply/g)).toHaveLength(1); // solo el resaltado
+    expect(appended.match(/\/CA 1/g)!.length).toBeGreaterThanOrEqual(3);
+  });
+
+  test('every mark color gives its exact /C bytes', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const known = core.textRuns(id, 0).find((r) => r.text === KNOWN_LINE)!;
+    for (const hex of Object.values(MARK))
+      core.createAnnotation(id, 0, {
+        subtype: 'Highlight',
+        name: newName(),
+        color: rgb(hex),
+        chars: { start: known.start, count: known.count },
+      });
+    const saved = core.save(id, true);
+    core.close(id);
+    const annots = await readWithPdfjs(saved, 1);
+    expect(annots.map((a) => [...a.color])).toEqual(Object.values(MARK).map(bytesOf));
+  });
+
+  test('a range over two lines gives one quad per line', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const runs = core.textRuns(id, 0);
+    const k = runs.findIndex((r) => r.text === KNOWN_LINE);
+    const [a, b] = [runs[k], runs[k + 1]];
+    const { quads } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.green),
+      chars: { start: a.start, count: b.start + b.count - a.start },
+    });
+    expect(quads).toHaveLength(2);
+    expect(quads[0].bottom).toBeGreaterThan(quads[1].top - 1); // la primera, encima
+    // Lo que da la operación vale para crearla otra vez igual (rehacer, D-02).
+    const again = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.green),
+      quads,
+    });
+    expect(again.quads).toEqual(quads);
+    core.close(id);
+  });
+
+  test('changing the color changes /C and the appearance on the page', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const known = core.textRuns(id, 0).find((r) => r.text === KNOWN_LINE)!;
+    const { key, quads } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.yellow),
+      chars: { start: known.start, count: known.count },
+    });
+    // Debajo de la «E» inicial, sin glifo: el color de la marca, tal cual (multiplicar sobre blanco).
+    const [x, y] = [quads[0].left + 2, quads[0].bottom + 1];
+    expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.yellow));
+    core.updateAnnotation(id, 0, key, rgb(MARK.blue));
+    expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.blue));
+    expect(core.annotations(id, 0).find((a) => a.key === key)!.color).toEqual(rgb(MARK.blue));
+    const saved = core.save(id, true);
+    core.close(id);
+    const [annot] = await readWithPdfjs(saved, 1);
+    expect([...annot.color]).toEqual(bytesOf(MARK.blue));
+  });
+
+  test('hiding takes it off the page (the pixel turns white again) and showing brings it back, same key', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const known = core.textRuns(id, 0).find((r) => r.text === KNOWN_LINE)!;
+    const { key, quads } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.pink),
+      chars: { start: known.start, count: known.count },
+    });
+    const [x, y] = [quads[0].left + 2, quads[0].bottom + 1];
+    expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.pink));
+    core.setAnnotationHidden(id, 0, key, true);
+    expect(pixelAt(id, x, y)).toEqual([255, 255, 255]);
+    expect(core.annotations(id, 0)).toEqual([]);
+    core.setAnnotationHidden(id, 0, key, false);
+    expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.pink));
+    expect(core.annotations(id, 0).map((a) => a.key)).toEqual([key]);
+    expect(codeOf(() => core.setAnnotationHidden(id, 0, 'nm:no-existe', true))).toBe('operation');
+    core.close(id);
+  });
+
+  test('anotado.pdf: identity by /NM, and by object number where it has none, the same opening the same bytes twice', () => {
+    const bytes = readFixture('anotado.pdf');
+    const first = core.open(bytes);
+    const second = core.open(bytes);
+    const view = (id: number, page: number) =>
+      core.annotations(id, page).map((a) => ({ key: a.key, subtype: a.subtype, editable: a.editable }));
+    const page1 = view(first.id, 0);
+    expect(page1).toEqual([
+      { key: `nm:${ANNOTATED.names.highlight}`, subtype: 'Highlight', editable: true },
+      { key: `nm:${ANNOTATED.names.underline}`, subtype: 'Underline', editable: true },
+      { key: expect.stringMatching(/^obj:\d+$/), subtype: 'StrikeOut', editable: true },
+      { key: expect.any(String), subtype: 'FreeText', editable: false },
+      { key: expect.any(String), subtype: 'Link', editable: false },
+    ]);
+    expect(view(first.id, 1)).toEqual([{ key: 'nm:otro-lector-nota', subtype: 'Text', editable: true }]);
+    expect(view(second.id, 0)).toEqual(page1);
+    const [highlight, , strikeOut] = core.annotations(first.id, 0);
+    expect(highlight.color).toEqual({ r: 255, g: 255, b: 0 });
+    expect(highlight.areas).toHaveLength(1);
+    expect(core.annotations(first.id, 1)[0].contents).toBe(ANNOTATED.note);
+    // La del número de objeto se edita y se oculta igual.
+    core.updateAnnotation(first.id, 0, strikeOut.key!, rgb(MARK.green));
+    expect(core.annotations(first.id, 0)[2].color).toEqual(rgb(MARK.green));
+    core.setAnnotationHidden(first.id, 0, strikeOut.key!, true);
+    expect(core.annotations(first.id, 0).map((a) => a.subtype)).toEqual([
+      'Highlight',
+      'Underline',
+      'FreeText',
+      'Link',
+    ]);
+    core.close(first.id);
+    core.close(second.id);
+  });
+
+  test('bad marks are operation errors and leave nothing on the page', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const color = rgb(MARK.yellow);
+    expect(codeOf(() => core.createAnnotation(id, 0, { subtype: 'Highlight', name: newName(), color }))).toBe(
+      'operation',
+    );
+    expect(
+      codeOf(() =>
+        core.createAnnotation(id, 0, {
+          subtype: 'Highlight',
+          name: '',
+          color,
+          chars: { start: 0, count: 5 },
+        }),
+      ),
+    ).toBe('operation');
+    expect(
+      codeOf(() =>
+        core.createAnnotation(id, 0, {
+          subtype: 'Highlight',
+          name: newName(),
+          color,
+          chars: { start: 99999, count: 5 },
+        }),
+      ),
+    ).toBe('operation');
+    expect(core.annotations(id, 0)).toEqual([]);
+    core.close(id);
+  });
+});
+
+// --- Spec 002: lista de la vista Anotaciones (T-05) ---
+
+describe('annotation list (spec 002, T-05)', () => {
+  test('anotado.pdf: the four entries in page and position order, with their marked text and note', () => {
+    const { id, pageCount } = core.open(readFixture('anotado.pdf'));
+    const list = core.annotationList(id, 0, pageCount);
+    expect(list.map((e) => [e.page, e.subtype, e.key])).toEqual([
+      [0, 'Highlight', `nm:${ANNOTATED.names.highlight}`],
+      [0, 'Underline', `nm:${ANNOTATED.names.underline}`],
+      [0, 'StrikeOut', expect.stringMatching(/^obj:\d+$/)],
+      [1, 'Text', 'nm:otro-lector-nota'],
+    ]);
+    expect(list.slice(0, 3).map((e) => e.text)).toEqual(ANNOTATED.lines[0].slice(1, 4).map(([, t]) => t));
+    expect(list[3].text).toBe('');
+    expect(list[3].contents).toBe(ANNOTATED.note);
+    expect(list[0].color).toEqual({ r: 255, g: 255, b: 0 });
+    expect(list[0].top).toBeLessThan(list[1].top);
+    // Los mismos identificadores que da el documento de la vista.
+    expect(list.filter((e) => e.page === 0).map((e) => e.key)).toEqual(
+      core
+        .annotations(id, 0)
+        .filter((a) => a.editable)
+        .map((a) => a.key),
+    );
+    // Por tramos: [from, to).
+    expect(core.annotationList(id, 1, 2).map((e) => e.subtype)).toEqual(['Text']);
+    expect(core.annotationList(id, 2, 9)).toEqual([]);
+    core.close(id);
+  });
+
+  test('marked text and notes are cut to 200 characters', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const runs = core.textRuns(id, 0);
+    const first = runs[0];
+    const last = runs.at(-1)!;
+    // Toda la página 1, de la primera letra a la última: más de 200 caracteres.
+    core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: 'pdefinitive-larga',
+      color: { r: 255, g: 212, b: 0 },
+      chars: { start: first.start, count: last.start + last.count - first.start },
+    });
+    const saved = core.save(id, true);
+    core.close(id);
+    const reopened = core.open(saved);
+    const [entry] = core.annotationList(reopened.id, 0, 1);
+    expect(entry.text.length).toBe(200);
+    expect(entry.text.startsWith(TEXT_LINES[0][0][1])).toBe(true);
+    core.close(reopened.id);
+  });
+
+  test('the list reads the file as saved, in a document of its own closed after each chunk; the view never loads those pages', async () => {
+    const path = createRequire(import.meta.url).resolve('@embedpdf/pdfium/pdfium.wasm');
+    const module = await init({ wasmBinary: readFileSync(path).buffer as ArrayBuffer });
+    const fns = module as unknown as Record<string, (...args: unknown[]) => number>;
+    const opened: number[] = [];
+    const closed: number[] = [];
+    const loadedIn: number[] = [];
+    const spy = (name: string, record: (result: number, args: unknown[]) => void) => {
+      const original = fns[name];
+      fns[name] = (...args: unknown[]) => {
+        const result = original(...args);
+        record(result, args);
+        return result;
+      };
+    };
+    spy('FPDF_LoadMemDocument', (doc) => opened.push(doc));
+    spy('FPDF_CloseDocument', (_, [doc]) => closed.push(doc as number));
+    spy('FPDF_LoadPage', (_, [doc]) => loadedIn.push(doc as number));
+    const own = new Core(module);
+    const { id, pageCount } = own.open(readFixture('anotado.pdf'));
+    const view = opened[0];
+    // Un cambio en el documento de la vista no sale en la lista: la lista es del fichero guardado.
+    own.setAnnotationHidden(id, 0, `nm:${ANNOTATED.names.highlight}`, true);
+    loadedIn.length = 0;
+    expect(own.annotationList(id, 0, pageCount)).toHaveLength(4);
+    expect(loadedIn.length).toBe(pageCount);
+    expect(loadedIn).not.toContain(view);
+    const forList = opened.slice(1);
+    expect(forList).toHaveLength(1);
+    expect(closed).toEqual(forList);
+    own.close(id);
+  });
+
+  test('an encrypted document is listed with its password', () => {
+    const { id, pageCount } = core.open(readFixture('contrasena.pdf'), FIXTURE_PASSWORD);
+    expect(core.annotationList(id, 0, pageCount)).toEqual([]);
     core.close(id);
   });
 });

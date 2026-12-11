@@ -13,6 +13,9 @@
 //   copiar, «Búsqueda» y «año» en varias formas, una palabra partida con guion y una frase que pasa
 //   de la página 1 a la 2.
 // - sin-texto.pdf: una página con solo formas vectoriales.
+// - anotado.pdf: dos páginas de texto con anotaciones «de otro lector» (spec 002, CA6): un Highlight,
+//   un Underline y un StrikeOut (este sin /NM) sobre líneas conocidas, una nota Text con su Popup, un
+//   FreeText y un enlace. Todas con su /AP, /T y /M fijos.
 // Importarlo no escribe nada: solo lanzado como script.
 import { createCipheriv, createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -50,10 +53,9 @@ const md5 = (...parts) => {
 const fixedId = (name) => md5(`pdefinitive-fixture:${name}`);
 export const FIXED_IDS = Object.freeze(
   Object.fromEntries(
-    ['contrasena.pdf', 'indice.pdf', 'enlaces.pdf', 'texto.pdf', 'sin-texto.pdf'].map((name) => [
-      name,
-      fixedId(name).toString('hex'),
-    ]),
+    ['contrasena.pdf', 'indice.pdf', 'enlaces.pdf', 'texto.pdf', 'sin-texto.pdf', 'anotado.pdf'].map(
+      (name) => [name, fixedId(name).toString('hex')],
+    ),
   ),
 );
 
@@ -482,6 +484,240 @@ async function withoutText() {
   return pdf.save({ useObjectStreams: false });
 }
 
+/** Fecha de modificación (/M) fija de las anotaciones de los fixtures. */
+const ANNOT_DATE = 'D:20260101000000Z';
+
+/**
+ * Texto de anotado.pdf: líneas de cada página ([altura en puntos desde abajo, texto]) y lo que llevan
+ * sus anotaciones «de otro lector» (spec 002, CA6). Helvetica 14, salvo el título (20).
+ */
+export const ANNOTATED = Object.freeze({
+  author: 'Otro lector',
+  lines: Object.freeze([
+    Object.freeze([
+      [770, 'Fixture con anotaciones de otro lector'],
+      [740, 'Esta línea la resaltó otro lector en amarillo.'],
+      [716, 'Esta línea la subrayó otro lector en azul.'],
+      [692, 'Esta línea la tachó otro lector en rojo.'],
+      [644, 'Un cuadro de texto libre, que no se edita:'],
+      [572, 'Ir a la página dos'],
+    ]),
+    Object.freeze([
+      [780, 'Página dos del fixture con anotaciones'],
+      [740, 'Junto a esta línea hay una nota de otro lector.'],
+    ]),
+  ]),
+  /** /NM de las que lo llevan; el tachado no lleva (identidad por número de objeto). */
+  names: Object.freeze({ highlight: 'otro-lector-resaltado', underline: 'otro-lector-subrayado' }),
+  /** /C de cada una, en 0–1. */
+  colors: Object.freeze({
+    highlight: [1, 1, 0],
+    underline: [0, 0.4, 1],
+    strikeOut: [0.9, 0.1, 0.1],
+    note: [1, 0.85, 0.2],
+  }),
+  note: 'Nota de otro lector: revisar esta frase.',
+  freeText: 'Texto libre de otro lector',
+  /** Rectángulos [izquierda, abajo, derecha, arriba] del icono de la nota y de su Popup (página 2). */
+  noteRect: Object.freeze([500, 735, 520, 755]),
+  popupRect: Object.freeze([400, 620, 580, 720]),
+  freeTextRect: Object.freeze([72, 604, 330, 632]),
+});
+
+const fmt = (n) => String(Math.round(n * 1000) / 1000);
+
+/** Cuadrilátero [x1, y1, x2, y2, x3, y3, x4, y4] y rectángulo de una línea de Helvetica 14 de `width`
+ *  puntos con su base en `y`: de la parte baja de los descendentes a la alta de las mayúsculas. */
+function lineBox(x, y, width) {
+  const [left, right, bottom, top] = [x, x + width, y - 3, y + 11];
+  return { quad: [left, top, right, top, left, bottom, right, bottom], rect: [left, bottom, right, top] };
+}
+
+/** Apariencia (/AP /N) de una anotación: un XObject de formulario con su contenido. */
+function appearance(context, rect, content, resources = {}) {
+  return context.register(
+    context.stream(content, {
+      Type: 'XObject',
+      Subtype: 'Form',
+      FormType: 1,
+      BBox: rect,
+      Matrix: [1, 0, 0, 1, 0, 0],
+      Resources: resources,
+    }),
+  );
+}
+
+/** Contenido de la apariencia de una marca: el resaltado multiplica (spec 002, F-09); el subrayado y
+ *  el tachado son una línea. */
+function markupContent(subtype, [r, g, b], [left, bottom, right, top]) {
+  const color = `${fmt(r)} ${fmt(g)} ${fmt(b)}`;
+  if (subtype === 'Highlight')
+    return `/GS0 gs ${color} rg ${fmt(left)} ${fmt(bottom)} ${fmt(right - left)} ${fmt(top - bottom)} re f`;
+  const y = subtype === 'Underline' ? bottom + 1 : (bottom + top) / 2;
+  return `${color} RG 1 w ${fmt(left)} ${fmt(y)} m ${fmt(right)} ${fmt(y)} l S`;
+}
+
+const MULTIPLY = { ExtGState: { GS0: { Type: 'ExtGState', BM: 'Multiply', CA: 1, ca: 1 } } };
+
+/**
+ * Añade a `page` una marca (Highlight, Underline o StrikeOut) con su /AP; con `contents`, también su
+ * nota y un Popup enlazado en los dos sentidos. Devuelve la referencia de la anotación. Lo usan
+ * anotado.pdf y tools/annotated-copy.mjs.
+ */
+export function addMarkup(pdf, page, { subtype, quad, rect, color, name, author, contents, popupRect, ap }) {
+  const context = pdf.context;
+  const dict = context.obj({
+    Type: 'Annot',
+    Subtype: subtype,
+    Rect: rect,
+    QuadPoints: quad,
+    C: color,
+    CA: 1,
+    F: 4,
+    M: PDFString.of(ANNOT_DATE),
+    AP: {
+      N:
+        ap ??
+        appearance(
+          context,
+          rect,
+          markupContent(subtype, color, rect),
+          subtype === 'Highlight' ? MULTIPLY : {},
+        ),
+    },
+  });
+  if (name) dict.set(PDFName.of('NM'), PDFString.of(name));
+  if (author) dict.set(PDFName.of('T'), PDFString.of(author));
+  if (contents !== undefined) dict.set(PDFName.of('Contents'), PDFHexString.fromText(contents));
+  const ref = context.register(dict);
+  page.node.addAnnot(ref);
+  if (contents !== undefined && popupRect) addPopup(pdf, page, ref, popupRect);
+  return ref;
+}
+
+/** Popup cerrado de la anotación `parent`, en `rect`, enlazado en los dos sentidos. */
+function addPopup(pdf, page, parent, rect) {
+  const context = pdf.context;
+  const popup = context.register(
+    context.obj({ Type: 'Annot', Subtype: 'Popup', Rect: rect, Parent: parent, Open: false }),
+  );
+  context.lookup(parent, PDFDict).set(PDFName.of('Popup'), popup);
+  page.node.addAnnot(popup);
+  return popup;
+}
+
+/** Apariencia de una marca para reutilizarla en varias anotaciones con el mismo rectángulo. */
+export function markupAppearance(pdf, subtype, color, rect) {
+  return appearance(
+    pdf.context,
+    rect,
+    markupContent(subtype, color, rect),
+    subtype === 'Highlight' ? MULTIPLY : {},
+  );
+}
+
+async function annotated() {
+  const pdf = await fixedDocument('Pdefinitive: fixture con anotaciones de otro lector');
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const context = pdf.context;
+  const pages = ANNOTATED.lines.map((lines) => {
+    const page = pdf.addPage(A4);
+    lines.forEach(([y, text], k) => page.drawText(text, { x: 72, y, size: k === 0 ? 20 : 14, font }));
+    return page;
+  });
+  const [first, second] = pages;
+  const box = (page, k) => {
+    const [y, text] = ANNOTATED.lines[page][k];
+    return lineBox(72, y, font.widthOfTextAtSize(text, 14));
+  };
+  const author = ANNOTATED.author;
+  const { names, colors } = ANNOTATED;
+  addMarkup(pdf, first, {
+    subtype: 'Highlight',
+    ...box(0, 1),
+    color: colors.highlight,
+    name: names.highlight,
+    author,
+  });
+  addMarkup(pdf, first, {
+    subtype: 'Underline',
+    ...box(0, 2),
+    color: colors.underline,
+    name: names.underline,
+    author,
+  });
+  // Sin /NM: su identidad es su número de objeto.
+  addMarkup(pdf, first, { subtype: 'StrikeOut', ...box(0, 3), color: colors.strikeOut, author });
+
+  // Un FreeText (se ve; no se edita ni se lista).
+  const [fl, fb, fr, ft] = ANNOTATED.freeTextRect;
+  const freeTextAp = appearance(
+    context,
+    ANNOTATED.freeTextRect,
+    `0 0 0 RG 1 w ${fl + 0.5} ${fb + 0.5} ${fr - fl - 1} ${ft - fb - 1} re S ` +
+      `BT /Helv 12 Tf 0 0 0 rg ${fl + 6} ${fb + 9} Td (${ANNOTATED.freeText}) Tj ET`,
+    { Font: { Helv: font.ref } },
+  );
+  first.node.addAnnot(
+    context.register(
+      context.obj({
+        Type: 'Annot',
+        Subtype: 'FreeText',
+        Rect: ANNOTATED.freeTextRect,
+        Contents: PDFString.of(ANNOTATED.freeText),
+        DA: PDFString.of('/Helv 12 Tf 0 0 0 rg'),
+        F: 4,
+        T: PDFString.of(author),
+        M: PDFString.of(ANNOT_DATE),
+        AP: { N: freeTextAp },
+      }),
+    ),
+  );
+  // Un enlace a la página 2 (sigue funcionando; no se selecciona).
+  first.node.addAnnot(
+    context.register(
+      context.obj({
+        Type: 'Annot',
+        Subtype: 'Link',
+        Rect: box(0, 5).rect,
+        Border: [0, 0, 0],
+        A: { S: 'GoTo', D: [second.ref, 'Fit'] },
+      }),
+    ),
+  );
+
+  // Nota Text (bocadillo) con su /Contents y su Popup, en la página 2.
+  const [nl, nb, nr, nt] = ANNOTATED.noteRect;
+  const [r, g, b] = colors.note;
+  const noteAp = appearance(
+    context,
+    ANNOTATED.noteRect,
+    `${fmt(r)} ${fmt(g)} ${fmt(b)} rg 0 0 0 RG 1 w ` +
+      `${nl + 0.5} ${nb + 4.5} m ${nl + 0.5} ${nt - 0.5} l ${nr - 0.5} ${nt - 0.5} l ${nr - 0.5} ${nb + 4.5} l ` +
+      `${nl + 8.5} ${nb + 4.5} l ${nl + 6.5} ${nb + 0.5} l ${nl + 4.5} ${nb + 4.5} l h B`,
+  );
+  const note = context.register(
+    context.obj({
+      Type: 'Annot',
+      Subtype: 'Text',
+      Rect: ANNOTATED.noteRect,
+      Name: 'Comment',
+      C: colors.note,
+      CA: 1,
+      F: 4,
+      Contents: PDFHexString.fromText(ANNOTATED.note),
+      NM: PDFString.of('otro-lector-nota'),
+      T: PDFString.of(author),
+      M: PDFString.of(ANNOT_DATE),
+      AP: { N: noteAp },
+    }),
+  );
+  second.node.addAnnot(note);
+  addPopup(pdf, second, note, ANNOTATED.popupRect);
+  setId(pdf, 'anotado.pdf');
+  return pdf.save({ useObjectStreams: false });
+}
+
 /** Bytes de cada fixture, por nombre. No escribe nada. */
 export async function buildFixtures() {
   return {
@@ -492,6 +728,7 @@ export async function buildFixtures() {
     'enlaces.pdf': await withLinks(),
     'texto.pdf': await withText(),
     'sin-texto.pdf': await withoutText(),
+    'anotado.pdf': await annotated(),
   };
 }
 
