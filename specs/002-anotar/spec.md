@@ -204,7 +204,8 @@ La barra no cambia: ningún botón fijo nuevo.
   - el fichero empieza por los bytes originales, idénticos;
   - se reabre en la app con las anotaciones;
   - pdf.js las lee como en CA1;
-  - el indicador desaparece.
+  - el indicador desaparece;
+  - lo que se creó y se borró sin guardar entre medias no llega al fichero, ni oculto: pdf.js no encuentra esa anotación (ni su `/NM`) en lo guardado, y el texto de su nota no está en los bytes del fichero, ni como cadena literal, ni en UTF-16BE, ni en hexadecimal.
 
   Chromium por OPFS; Firefox y WebKit por descarga. En el escritorio, por CDP, en la misma ruta. Guardar otra vez tras un cambio nuevo añade otro anexo, y el anterior sigue intacto.
 - **CA9 (F-11, Guardar como):** Ctrl+Shift+S escribe el documento en el destino nuevo:
@@ -280,6 +281,9 @@ Decididos por el arquitecto con el mantenedor el 2026-12-11, antes de implementa
 - **F-11:** en Firefox y Safari, la copia descargada cuenta como guardado (el indicador desaparece), y el aviso dice que el original no cambia.
 - **Fixture firmado:** la clave privada de prueba no se versiona. Se genera con una semilla fija en `generate-fixtures.mjs` o se usa una vez y se descarta; se versionan solo el certificado y el PDF firmado, y el fixture sigue siendo determinista (`tasks.md`, T-16).
 - **CA16:** la medida la lanza Claude Code al cerrar el tramo 4, con la GPU integrada (`tasks.md`, T-26).
+
+Decidido por el arquitecto con el mantenedor el 2026-12-11, al cerrar el tramo 1:
+- **CA8:** lo que se crea y se borra en la misma sesión, sin guardar entre medias, no llega nunca al fichero guardado, ni oculto. Se comprueba con pdf.js en el fichero guardado y buscando en sus bytes el texto de la nota borrada (`tasks.md`, T-17 y T-20). Lo que ya se guardó y se borra después sí queda en la revisión anterior: el guardado es incremental y el anexo anterior sigue intacto (CA8).
 
 ## Fuera de alcance
 - Guardado automático: nada se escribe sin Guardar (constitución §3).

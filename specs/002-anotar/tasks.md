@@ -181,6 +181,9 @@ Del 2026-12-11, antes del tramo 1, decididos por el arquitecto con el mantenedor
 - T-16: la clave privada de prueba no se versiona (ver «Fixtures nuevos»).
 - T-26: la medida de CA16 la lanza Claude Code al cerrar el tramo 4, con la GPU integrada.
 
+Del 2026-12-11, al cerrar el tramo 1:
+- CA8: lo creado y borrado sin guardar entre medias no llega nunca al fichero guardado, ni oculto; lo comprueban T-17 (motor) y T-20 (interfaz), con pdf.js y buscando el texto de la nota en los bytes.
+
 ## Tramo 1 — Marcar, vista Anotaciones y deshacer (F-09, vista Anotaciones, P1)
 
 **T-01 · Fixtures del tramo 1.** Criterios: CA6, CA7.
@@ -297,7 +300,8 @@ Del 2026-12-11, antes del tramo 1, decididos por el arquitecto con el mantenedor
   - con el fixture, pintadas todas las páginas y hecha una búsqueda, el anexo de un resaltado ocupa menos de 16 KB;
   - en `firmado.pdf`, con un resaltado y una nota, el verificador da la firma por válida y pdf.js lee las anotaciones;
   - en `contrasena.pdf`, el resultado sin contraseña da `password`, con ella abre y tiene la anotación; con el cifrado quitado a propósito, da `encryption` y no devuelve bytes;
-  - en `anotado.pdf`, el color y el borrado quedan en lo guardado, y las demás anotaciones no se reescriben: sus objetos no están en el anexo.
+  - en `anotado.pdf`, el color y el borrado quedan en lo guardado, y las demás anotaciones no se reescriben: sus objetos no están en el anexo;
+  - CA8: un resaltado con nota y una nota suelta, creados y borrados sin guardar entre medias, no están en lo que devuelve `saveChanges`: pdf.js no encuentra su `/NM` (tampoco oculta) y el texto de sus notas no está en los bytes (cadena literal, UTF-16BE y hexadecimal). Con otra marca que sí se guarda, para que el anexo no esté vacío.
 
 **T-18 · Rust: guardar en la ruta abierta y sus fallos.** Criterios: CA12, CA8 (escritorio).
 - Qué: `write_atomic` con la marca esperada, los códigos nuevos, el temporal con su patrón, su limpieza y el gancho de pausa (ver «Guardar»).
@@ -313,6 +317,7 @@ Del 2026-12-11, antes del tramo 1, decididos por el arquitecto con el mantenedor
 - Qué: Ctrl+S, Ctrl+Shift+S y su grupo del menú; el indicador; los avisos de la maqueta (error, fichero cambiado fuera, copia descargada); tras guardar, `markSaved`, el historial vacío y sin indicador; Guardar como cambia el nombre, el fichero y el reciente de la pestaña.
 - Test primero (E2E-web):
   - CA8, por OPFS y por descarga, con un segundo guardado que añade otro anexo y deja intacto el primero;
+  - CA8, lo creado y borrado en la sesión: un resaltado con nota, creado y borrado con la interfaz antes de Ctrl+S, no está en el fichero guardado (pdf.js, y el texto de la nota buscado en sus bytes como en T-17);
   - CA9; CA13, con los fallos simulados y el fichero cambiado;
   - CA10 en Chromium: el PDF de 1.000 páginas recorrido entero, una búsqueda y un resaltado dan un anexo de menos de 64 KB; con el fixture, de menos de 16 KB;
   - CA11: `firmado.pdf` con un resaltado y una nota, guardado por OPFS, y el verificador da la firma por válida;

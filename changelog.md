@@ -1,5 +1,49 @@
 # Changelog
 
+## 2026-12-11 — H2, tramo 1: marcar, vista Anotaciones y deshacer
+
+**Hecho.**
+- Motor (T-04, T-05):
+  - Resaltado, Subrayado y Tachado se crean, cambian de color y se ocultan en el Worker, con `/NM`, `/M` y `/AP`, y sin `/T`.
+  - Los cuadriláteros salen de las cajas holgadas de PDFium (`FPDFText_GetLooseCharBox`): con la ajustada, el borde izquierdo caía 1,2 pt dentro de la primera letra.
+  - El color va con `EPDFAnnot_SetColor` y `EPDFAnnot_GetColor`, porque `FPDFAnnot_SetColor` y `FPDFAnnot_GetColor` fallan si la anotación ya tiene `/AP`.
+  - La vista Anotaciones se lee por tramos de 25 páginas en un documento aparte, como la búsqueda.
+- Interfaz (T-06 a T-09):
+  - Pastilla de selección: Resaltar, Subrayar y Tachar | cinco colores | Copiar, con H, U, X y 1 a 5. «Nota» llega en el tramo 2.
+  - Una anotación se selecciona con un clic: contorno de acento y pastilla colores | Borrar. Esc o un clic fuera la deseleccionan; Supr la borra.
+  - Tercera vista del panel, virtualizada.
+  - Historial por pestaña, con cambios netos: Ctrl+Z, Ctrl+Y y Ctrl+Mayús+Z, y Deshacer y Rehacer en el menú.
+  - Tras cada cambio se repintan la página, sus teselas y su miniatura.
+  - El color elegido se guarda en los ajustes; al empezar, amarillo.
+- Fixtures (T-01): `anotado.pdf` (anotaciones de otro lector, con una nota, un texto libre y un enlace) y `tools/annotated-copy.mjs` (un resaltado con nota en cada página).
+- `desktop-checks.mjs` y `measure-desktop.mjs` comparan solo el tipo de cada anotación: T-04 añadió identidad, color y cajas, y la primera pasada de la suite falló ahí.
+- `spec.md` y `tasks.md`, en «Cambios posteriores a la aprobación»:
+  - los cuatro cambios del arranque del tramo;
+  - al cerrarlo, CA8: lo que se crea y se borra sin guardar entre medias no llega nunca al fichero, ni oculto. Lo prueban T-17 y T-20.
+- Sin dependencias nuevas.
+
+**Probado.**
+- `pnpm test:rapido`: 246 tests.
+- `tests/e2e/anotar.spec.ts`, 11 tests en Chromium y Firefox: CA1, CA2 (dos páginas, giro, 300 % con teselas, invertidas), CA3, CA6, CA7, CA19 (atajos del tramo y red), CA22 y el recorrido del tramo.
+  - CA7 con el PDF de 1.005 páginas, en la pasada de la suite: 1.005 entradas en 3,2 s, hueco máximo de 83 ms y 18 entradas en el DOM como mucho en Chromium; en Firefox, 3,5 s, 134 ms y 17.
+- `pnpm test`: todo OK en 469 s, con el portátil en batería (37 %) y 6,6 GB libres.
+  - Rápida 49 s, build web 3 s, Playwright 245 s (135 OK y 11 saltados), licencias 12 s, build de Tauri 84 s, escritorio 73 s (16/16).
+  - Antes, una pasada falló en escritorio (las herramientas, arriba) y Claude Code paró otra por falta de memoria.
+- `pnpm test:memoria`, con la integrada: OK en 369 s.
+  - Empezó en batería (30 %) y acabó enchufado (35 %).
+  - Panel del portátil al 125 %, sin monitor externo: pc mide a dpr 1,25. Al cierre de H1 medía a dpr 1, en el monitor, así que esa fila no es comparable.
+
+  | Medida | Configuración | Picos 1/2/3 | Reposo 1 / final |
+  |---|---|---|---|
+  | `test:memoria` | pc, dpr 1,25 | 321 / 306 / 308 | 236 / 225 (−5 %) |
+  | `test:memoria` | alta-densidad | 522 / 516 / 508 | 307 / 305 (−1 %) |
+
+**Abierto.**
+- Revisión visual del mantenedor: las dos pastillas, los cinco colores, el contorno, la vista Anotaciones (clara y oscura), y deshacer y rehacer.
+- Hasta T-23, si cae el Worker, el historial de la pestaña empieza de cero.
+- Ctrl+S y Ctrl+Mayús+S no hacen nada hasta el tramo 3.
+- Lo guardado en los tests es el `save` de H0 del documento de la vista, donde lo borrado lleva la marca Hidden. El guardado de verdad llega en el tramo 3.
+
 ## 2026-12-10 — H2: spec 002 aprobada y sus tareas
 
 **Hecho.**
