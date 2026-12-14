@@ -662,10 +662,18 @@
           engine.close(id).catch(() => {}); // se cerró mientras se reabría
           continue;
         }
+        // CA17: con el fichero como se abrió o se guardó, los cambios de la sesión se aplican otra vez al
+        // documento nuevo y el historial sigue. Si cambió fuera, se abre lo que hay y se avisa.
+        const current = tabOf(tab.uid)?.file ?? tab.file;
+        if (fresh.size === current.size && fresh.modified === current.modified)
+          await tab.annotations.restore(id);
+        else {
+          const lost = tab.annotations.dirty;
+          tab.annotations.reopened(id);
+          replaceTab(tab.uid, { file: { ...current, size: fresh.size, modified: fresh.modified } });
+          if (lost) notice = { key: 'error.reopen_changed', values: { name: tab.name } };
+        }
         replaceTab(tab.uid, { docId: id, status: 'open' });
-        // Hasta T-23 los cambios de la sesión no se aplican otra vez al documento reabierto: su
-        // historial empieza de cero, para no deshacer lo que el documento nuevo no tiene.
-        tab.annotations.reopened(id);
         // La búsqueda que se cortó sigue desde donde estaba la pestaña.
         const s = tab.search;
         if (s.query.trim() !== '' && !s.done) {

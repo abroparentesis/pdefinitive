@@ -95,3 +95,62 @@ describe('saving from the tab queue (spec 002, T-20)', () => {
     expect(tab.dirty).toBe(false);
   });
 });
+
+describe('reopening after a Worker crash with unsaved changes (spec 002, CA17, T-23)', () => {
+  /** Motor que anota cada llamada con el documento: la clave de lo creado sale de su /NM. */
+  function recordingEngine() {
+    const calls: string[] = [];
+    const engine = {
+      createAnnotation: async (
+        id: DocumentId,
+        page: number,
+        annotation: { name: string; contents?: string },
+      ) => {
+        calls.push(`${id} create ${page} ${annotation.name.slice(-4)} ${annotation.contents ?? ''}`);
+        return { key: `nm:${annotation.name}`, quads: [{ left: 1, bottom: 2, right: 3, top: 4 }] };
+      },
+      updateAnnotation: async (id: DocumentId, _page: number, key: string, edit: object) => {
+        calls.push(`${id} update ${key.slice(-4)} ${JSON.stringify(edit)}`);
+      },
+      setAnnotationHidden: async (id: DocumentId, _page: number, key: string, hidden: boolean) => {
+        calls.push(`${id} hidden ${key.slice(-4)} ${hidden}`);
+      },
+      annotations: async () => [],
+      annotationList: async () => [],
+    } as unknown as AnnotationEngine;
+    return { engine, calls };
+  }
+
+  it('replays what was done, in order, on the new document; what was undone stays undoable and redoable', async () => {
+    const { engine, calls } = recordingEngine();
+    const tab = new TabAnnotations(engine, 1 as DocumentId, 3);
+    const one = await tab.addNote(0, { x: 0.1, y: 0.1 });
+    tab.edit({ page: 0, key: one.key, subtype: 'Text', color: null }, '');
+    await tab.closeNote('Hola');
+    const two = await tab.addNote(1, { x: 0.2, y: 0.2 });
+    tab.select({ page: 1, key: two.key, subtype: 'Text', color: null });
+    await tab.remove();
+    const three = await tab.addNote(2, { x: 0.3, y: 0.3 });
+    await tab.undo();
+    expect(tab.done).toHaveLength(4);
+    expect(tab.undone).toHaveLength(1);
+    calls.length = 0;
+
+    await tab.restore(2 as DocumentId);
+    const tail = (m: { name: string }) => m.name.slice(-4);
+    expect(calls).toEqual([
+      `2 create 0 ${tail(one)} `,
+      `2 update ${tail(one)} {"contents":"Hola"}`,
+      `2 create 1 ${tail(two)} `,
+      `2 hidden ${tail(two)} true`,
+      `2 create 2 ${tail(three)} `,
+      `2 hidden ${tail(three)} true`,
+    ]);
+    // El historial y el indicador siguen; deshacer y rehacer van al documento nuevo.
+    expect(tab.done).toHaveLength(4);
+    expect(tab.dirty).toBe(true);
+    calls.length = 0;
+    await tab.redo();
+    expect(calls).toEqual([`2 hidden ${tail(three)} false`]);
+  });
+});

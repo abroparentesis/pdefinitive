@@ -14,6 +14,7 @@ import type {
 } from '../../engine/engine';
 import {
   History,
+  annotationOf,
   netChanges,
   overlayEntries,
   saveChangesOf,
@@ -129,12 +130,35 @@ export class TabAnnotations {
     return this.revisions[page] ?? 0;
   }
 
-  /** El documento se reabrió con otro id (caída del Worker). Hasta T-23, que vuelve a aplicar los
-   *  cambios, la sesión empieza de cero: el documento nuevo no los tiene. */
+  /** El documento se reabrió con otro id (caída del Worker) y el fichero cambió fuera: la sesión
+   *  empieza de cero, sobre lo que hay ahora en el fichero (CA17). */
   reopened(docId: DocumentId): void {
-    this.docId = docId;
     this.history.clear();
     this.sync();
+    this.moveTo(docId);
+  }
+
+  /**
+   * El documento se reabrió con otro id tras una caída del Worker, y el fichero sigue como se abrió o
+   * se guardó (CA17): los pasos hechos se aplican otra vez al documento nuevo, en orden; lo creado en
+   * los deshechos se crea oculto, para que rehacerlo siga valiendo. El historial y el indicador siguen.
+   */
+  restore(docId: DocumentId): Promise<void> {
+    this.moveTo(docId);
+    return this.run(async () => {
+      for (const step of this.history.done) for (const change of step) await this.replay(change);
+      for (const step of this.history.undone)
+        for (const change of step) {
+          if (change.kind !== 'create') continue;
+          await this.replay(change);
+          await this.engine.setAnnotationHidden(this.docId, change.mark.page, change.mark.key, true);
+        }
+    });
+  }
+
+  /** Pasa a otro documento del motor: sin selección ni editor, y la vista Anotaciones se lee de él. */
+  private moveTo(docId: DocumentId): void {
+    this.docId = docId;
     this.selected = null;
     this.editing = null;
     this.placing = false;
@@ -142,6 +166,13 @@ export class TabAnnotations {
     this.base = [];
     this.baseDone = false;
     this.listedUpTo = 0;
+  }
+
+  /** Un cambio hecho, otra vez sobre el documento nuevo; lo creado, con lo que tenía al crearse. */
+  private async replay(change: Change): Promise<void> {
+    if (change.kind !== 'create') return this.apply(change, true);
+    await this.engine.createAnnotation(this.docId, change.mark.page, annotationOf(change.mark));
+    this.bump(change.mark.page);
   }
 
   select(annotation: SelectedAnnotation | null): void {

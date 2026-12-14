@@ -4,10 +4,12 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { KNOWN_LINE, SIGNED } from '../../tools/generate-fixtures.mjs';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { FIXTURE_PASSWORD, KNOWN_LINE, SIGNED } from '../../tools/generate-fixtures.mjs';
 import { verifySignatures } from '../../tools/verify-signature.mjs';
 import {
   LINE,
+  PDFJS_FONTS,
   TEXTO,
   activeName,
   annotationsIn,
@@ -24,6 +26,8 @@ import {
 import {
   FIXTURES,
   HAS_CORPUS,
+  fixtureCopy,
+  openPdf,
   THOUSAND_PAGES,
   expect,
   openPainted,
@@ -432,4 +436,142 @@ test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel
   await page.close({ runBeforeUnload: true });
   await expect.poll(() => page.isClosed()).toBe(true);
   expect(asked).toEqual(['beforeunload']);
+});
+
+test('CA14: a PDF with a password is saved encrypted with the same one: reopening asks for it and shows the annotation, pdf.js reads it with it; if the encryption cannot be kept nothing is written and the app says so', async ({
+  page,
+  tmp,
+  browserName,
+}) => {
+  const path = join(FIXTURES, 'contrasena.pdf');
+  const original = new Uint8Array(readFileSync(path));
+  const line = 'Documento protegido con contraseña para las pruebas de Pdefinitive.';
+  const unlock = async (file: string) => {
+    await openPdf(page, file);
+    const dialog = page.getByRole('dialog');
+    await dialog.getByLabel('Contraseña').fill(FIXTURE_PASSWORD);
+    await dialog.getByLabel('Contraseña').press('Enter');
+    await expect(dialog).toHaveCount(0);
+    await waitPainted(page, 1);
+  };
+  await page.goto('/?harness');
+  await unlock(path);
+  await dragLine(page, 1, line);
+  await page.keyboard.press('h');
+  const saved = await saveByUser(page);
+  expect(startsWith(saved, original)).toBe(true);
+
+  // pdf.js: sin contraseña no abre; con ella, lee el resaltado.
+  await expect(
+    getDocument({ data: saved.slice(), standardFontDataUrl: PDFJS_FONTS }).promise,
+  ).rejects.toMatchObject({
+    name: 'PasswordException',
+  });
+  const task = getDocument({
+    data: saved.slice(),
+    password: FIXTURE_PASSWORD,
+    standardFontDataUrl: PDFJS_FONTS,
+  });
+  try {
+    const annotations = await (await (await task.promise).getPage(1)).getAnnotations();
+    expect(annotations.map((a) => a.subtype)).toEqual(['Highlight']);
+  } finally {
+    await task.destroy();
+  }
+
+  // Si el cifrado no se puede conservar (gancho de pruebas), no se escribe nada y lo dice.
+  const downloads: string[] = [];
+  page.on('download', (d) => downloads.push(d.suggestedFilename()));
+  await dragLine(page, 1, line);
+  await page.keyboard.press('u');
+  await expect(unsaved(page)).toBeVisible();
+  await page.evaluate(() => (window as unknown as HarnessWindow).__harness.breakEncryption());
+  await page.keyboard.press('Control+S');
+  await expect(page.getByRole('alert')).toContainText('No se puede conservar la contraseña del documento');
+  await expect(unsaved(page)).toBeVisible();
+  if (browserName === 'chromium')
+    expect(sha256((await opfsBytes(page, 'contrasena.pdf'))!)).toBe(sha256(saved));
+  expect(downloads).toEqual([]);
+
+  // Reabrir lo guardado pide la misma contraseña y muestra la anotación.
+  const reopened = join(tmp, 'contrasena-guardado.pdf');
+  writeFileSync(reopened, saved);
+  await unlock(reopened);
+  await expect.poll(() => engineKinds(page)).toEqual(['Highlight']);
+});
+
+test('CA17: with two tabs with unsaved changes the Worker is killed: both reopen with their annotations and the indicator, and Save writes them; a file changed outside opens as it is and the app says the changes could not be applied', async ({
+  page,
+  tmp,
+  browserName,
+}) => {
+  const statuses = () =>
+    page.evaluate(() => (window as unknown as HarnessWindow).__harness.tabs().map((t) => [t.name, t.status]));
+  const crashWith = async (name: string) => {
+    const busy = await page.evaluate(
+      (n) => (window as unknown as HarnessWindow).__harness.tabs().find((t) => t.name === n)!.docId,
+      name,
+    );
+    await page.evaluate((id) => (window as unknown as HarnessWindow).__harness.killWorker(id, 300), busy);
+  };
+  const select = (name: string) => page.getByRole('tab', { name, exact: true }).click();
+  await page.goto('/?harness');
+
+  // a.pdf: un resaltado y otro con su nota; b.pdf: un subrayado. c.pdf, sin cambios, está en curso al caer.
+  await openPainted(page, fixtureCopy(tmp, 'texto.pdf', 'a.pdf'));
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await dragLine(page, 1, LINE(2));
+  await page.keyboard.press('n');
+  await page.keyboard.type('Nota de a');
+  await page.keyboard.press('Control+Enter');
+  await expect(noteEditor(page)).toHaveCount(0);
+  await openPainted(page, fixtureCopy(tmp, 'texto.pdf', 'b.pdf'));
+  await dragLine(page, 1, LINE(3));
+  await page.keyboard.press('u');
+  await openPainted(page, fixtureCopy(tmp, 'varias-paginas.pdf', 'c.pdf'));
+  await crashWith('c.pdf');
+  await expect.poll(statuses, { timeout: 15_000 }).toEqual([
+    ['a.pdf', 'open'],
+    ['b.pdf', 'open'],
+    ['c.pdf', 'failed'],
+  ]);
+
+  await select('a.pdf');
+  await expect(unsaved(page)).toBeVisible();
+  await expect.poll(() => engineKinds(page)).toEqual(['Highlight', 'Highlight']);
+  expect(await history(page)).toEqual({ undo: 2, redo: 0 });
+  const a = await savedNotes(page, 1, 'ctrl+s');
+  expect(a.map((n) => [n.subtype, n.contents])).toEqual([
+    ['Highlight', ''],
+    ['Highlight', 'Nota de a'],
+    ['Popup', 'Nota de a'],
+  ]);
+  await select('b.pdf');
+  await expect(unsaved(page)).toBeVisible();
+  await expect.poll(() => engineKinds(page)).toEqual(['Underline']);
+  expect((await annotationsIn(await saveByUser(page)))[0].map((x) => x.subtype)).toEqual(['Underline']);
+
+  // Cambiado fuera antes de la caída (Chromium, OPFS): se abre lo que hay, sin los cambios, y se avisa.
+  if (browserName !== 'chromium') return;
+  await openPainted(page, fixtureCopy(tmp, 'texto.pdf', 'd.pdf'));
+  await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('d.pdf'));
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  const outside = [...readFileSync(TEXTO), ...new TextEncoder().encode('\n% cambiado fuera\n')];
+  await page.evaluate(
+    (bytes) => (window as unknown as HarnessWindow).__harness.writeOpfs('d.pdf', bytes),
+    outside,
+  );
+  await openPainted(page, fixtureCopy(tmp, 'varias-paginas.pdf', 'e.pdf'));
+  await crashWith('e.pdf');
+  // La pestaña en curso al caer tiene su propio aviso (F-06): hay dos alertas.
+  await expect(page.getByRole('alert').filter({ hasText: 'Los cambios sin guardar' })).toHaveText(
+    'Los cambios sin guardar de «d.pdf» no se han podido aplicar: el fichero cambió fuera de la app.',
+    { timeout: 15_000 },
+  );
+  await select('d.pdf');
+  await expect(unsaved(page)).toHaveCount(0);
+  await expect.poll(() => engineKinds(page)).toEqual([]);
+  expect(await history(page)).toEqual({ undo: 0, redo: 0 });
 });

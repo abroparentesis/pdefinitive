@@ -89,6 +89,19 @@ fn read_checked(canonical: Result<PathBuf, FileError>) -> Result<Vec<u8>, FileEr
     })
 }
 
+/// Tamaño y fecha de un fichero permitido, sin leerlo: tras una caída del motor, la interfaz los compara
+/// con los del último guardado o apertura antes de volver a aplicar los cambios (spec 002, CA17).
+#[tauri::command]
+fn file_mark(path: String, state: Shared<'_>) -> Result<FileInfo, FileError> {
+    let canonical = lock(&state).check_read(Path::new(&path));
+    mark_checked(canonical)
+}
+
+/// La marca solo si la ruta pasó la lista (D-01).
+fn mark_checked(canonical: Result<PathBuf, FileError>) -> Result<FileInfo, FileError> {
+    state::file_info(&canonical?)
+}
+
 /// Abre un reciente sin diálogo. Si el fichero ya no existe, sale de la lista (`not_found`).
 #[tauri::command]
 fn open_recent(path: String, state: Shared<'_>) -> Result<FileInfo, FileError> {
@@ -715,6 +728,7 @@ pub fn run() {
             open_dialog,
             save_dialog,
             read_file,
+            file_mark,
             write_atomic,
             startup_file,
             open_recent,
@@ -844,6 +858,11 @@ mod tests {
         assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
         let error = read_checked(state.check_read(&target)).unwrap_err();
         assert_eq!(error.code, FileErrorCode::NotAllowed);
+        // La marca (tamaño y fecha, para CA17) tampoco se da de una ruta no elegida.
+        assert_eq!(
+            mark_checked(state.check_read(&target)).unwrap_err().code,
+            FileErrorCode::NotAllowed
+        );
         assert!(serde_json::to_string(&error)
             .unwrap()
             .contains(r#""code":"not_allowed""#));
@@ -851,6 +870,9 @@ mod tests {
         // La misma ruta, abierta como por argumento: se lee y se escribe.
         state.choose_to_open(&target).unwrap();
         assert_eq!(read_checked(state.check_read(&target)).unwrap(), ORIGINAL);
+        let mark = mark_checked(state.check_read(&target)).unwrap();
+        assert_eq!(mark.size, ORIGINAL.len() as u64);
+        assert!(mark.modified > 0);
         write_checked(state.check_write(&target), b"new", Some(&hex(b"new")), None).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
 

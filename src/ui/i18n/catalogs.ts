@@ -126,6 +126,8 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'error.engine_crashed_tab':
       'El motor de PDF falló mientras trabajaba con «{name}». Para no repetir el fallo, no se ha vuelto a abrir: cierra la pestaña y ábrelo de nuevo.',
     'error.reopen': 'No se pudo volver a abrir «{name}» tras el fallo del motor.',
+    'error.reopen_changed':
+      'Los cambios sin guardar de «{name}» no se han podido aplicar: el fichero cambió fuera de la app.',
     'error.unknown': 'No se pudo abrir «{name}».',
     'error.annotate': 'No se pudo cambiar la anotación.',
     'error.page': 'No se pudo pintar la página {number}.',
@@ -279,6 +281,8 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'error.engine_crashed_tab':
       'The PDF engine failed while working on “{name}”. To avoid repeating the failure it was not reopened: close the tab and open it again.',
     'error.reopen': 'Could not reopen “{name}” after the engine failure.',
+    'error.reopen_changed':
+      'The unsaved changes to “{name}” could not be applied: the file changed outside the app.',
     'error.unknown': 'Could not open “{name}”.',
     'error.annotate': 'Could not change the annotation.',
     'error.page': 'Could not render page {number}.',

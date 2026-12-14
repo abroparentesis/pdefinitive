@@ -84,7 +84,8 @@ export interface Platform {
   startupFile(): Promise<OpenedFile | null>;
   /** Escucha lo soltado y la instancia única. Devuelve la función que deja de escuchar. */
   onOpenRequest(events: OpenRequestEvents): () => void;
-  /** Vuelve a leer un fichero ya abierto (otra contraseña, P5; caída del motor, F-06). */
+  /** Vuelve a leer un fichero ya abierto (otra contraseña, P5; caída del motor, F-06), con su tamaño y
+   *  su fecha de ahora (spec 002, CA17). */
   reopen(file: SaveTarget): Promise<OpenedFile>;
   /** Abre un reciente: en el escritorio, sin diálogo; en la web, por el diálogo (el navegador no deja
    *  reabrir un fichero sin que el usuario lo elija). `null` si se cancela. */

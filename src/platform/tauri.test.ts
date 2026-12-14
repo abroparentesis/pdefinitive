@@ -11,6 +11,15 @@ vi.mock('@tauri-apps/api/core', () => ({
   invoke: vi.fn(async (command: string, args?: unknown, options?: unknown) => {
     calls.push({ command, args, options });
     if (command === 'save_dialog') return dialogAnswer;
+    if (command === 'read_file') return new TextEncoder().encode('%PDF-1.7').buffer;
+    if (command === 'file_mark')
+      return {
+        path: 'C:\\docs\\documento.pdf',
+        name: 'documento.pdf',
+        folder: 'C:\\docs',
+        size: 4321,
+        modified: 7000,
+      };
     if (command === 'write_atomic') {
       if (writeFailure) throw writeFailure;
       const path = decodeURIComponent((options as { headers: Record<string, string> }).headers['x-path']);
@@ -206,5 +215,16 @@ describe('closing the window (spec 002, T-21)', () => {
     answer(false);
     await first;
     expect(calls.map((c) => c.command)).toEqual(['hold_close', 'hold_close']);
+  });
+});
+
+describe('rereading after a Worker crash (spec 002, CA17, T-23)', () => {
+  test('reopen gives the bytes and the file as it is now, to compare with its mark', async () => {
+    calls.length = 0;
+    const platform = createTauriPlatform({ verify: async () => {} });
+    const fresh = await platform.reopen(OPENED);
+    expect(calls.map((c) => c.command).sort()).toEqual(['file_mark', 'read_file']);
+    expect(new TextDecoder().decode(fresh.data)).toBe('%PDF-1.7');
+    expect(fresh).toMatchObject({ key: OPENED.key, size: 4321, modified: 7000, ref: OPENED.ref });
   });
 });

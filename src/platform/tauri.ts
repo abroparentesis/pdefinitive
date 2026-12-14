@@ -116,8 +116,12 @@ export function createTauriPlatform({ verify }: { verify: VerifyPdf }): Platform
       return () => stops.forEach((stop) => stop.then((f) => f()));
     },
     async reopen(file) {
-      const bytes = await call<ArrayBuffer>('read_file', { path: file.ref });
-      return { ...file, data: new Uint8Array(bytes) };
+      // Con su tamaño y su fecha de ahora: tras una caída, la interfaz los compara con la marca (CA17).
+      const [bytes, now] = await Promise.all([
+        call<ArrayBuffer>('read_file', { path: file.ref }),
+        call<FileInfo>('file_mark', { path: file.ref }),
+      ]);
+      return { ...file, size: now.size, modified: now.modified, data: new Uint8Array(bytes) };
     },
     async openRecent(entry) {
       return load(await call<FileInfo>('open_recent', { path: entry.key }));

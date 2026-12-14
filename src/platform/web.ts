@@ -316,8 +316,16 @@ export function createWebPlatform({
     },
     async reopen(file) {
       const { file: read, handle } = file.ref as WebRef;
-      const current = handle ? await handle.getFile() : read;
-      return { ...file, data: new Uint8Array(await current.arrayBuffer()) };
+      // Sin handle, lo leído es una instantánea (o la copia descargada): no cambia. Con handle, el
+      // fichero de ahora, con su tamaño y su fecha, para compararlos con la marca (CA17).
+      if (!handle) return { ...file, data: new Uint8Array(await read.arrayBuffer()) };
+      const current = await handle.getFile();
+      return {
+        ...file,
+        size: current.size,
+        modified: current.lastModified,
+        data: new Uint8Array(await current.arrayBuffer()),
+      };
     },
     openRecent() {
       return platform.open();
