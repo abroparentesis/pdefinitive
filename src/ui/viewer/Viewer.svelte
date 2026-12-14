@@ -488,6 +488,7 @@
   /** Dónde va el editor de nota, en px CSS desde la esquina del área, y su alto. */
   let editorPlace = $state<{ left: number; top: number } | null>(null);
   let editorHeight = $state(180);
+  let noteEditorView = $state<ReturnType<typeof NoteEditor>>();
   /** Dónde va a estar la anotación que se está creando (la selección o el icono), en px de la
    *  pantalla: el editor se abre a su lado sin esperar a su contorno. */
   let noteAnchor: { left: number; top: number; right: number; bottom: number } | null = null;
@@ -649,6 +650,11 @@
   }
 
   /** Lleva a la vista una página si no se ve (deshacer y rehacer). */
+  /** Si el editor de nota está abierto, aplica lo escrito y lo cierra (antes de guardar). */
+  export function applyNote(): void {
+    noteEditorView?.apply();
+  }
+
   export function revealPage(index: number) {
     const shown = visible;
     if (shown && index >= shown.first && index <= shown.last) return;
@@ -1180,6 +1186,7 @@
   {#if noteEditor && editorPlace}
     {#key noteEditor.serial}
       <NoteEditor
+        bind:this={noteEditorView}
         page={noteEditor.page + 1}
         color={noteEditor.subtype === 'Text' || !noteEditor.color
           ? MARK_COLORS.yellow

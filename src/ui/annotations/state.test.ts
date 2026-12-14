@@ -51,3 +51,47 @@ describe('note editor and the tab queue', () => {
     expect(tab.undone).toEqual([]);
   });
 });
+
+describe('saving from the tab queue (spec 002, T-20)', () => {
+  it('saves the changes made before it; one asked for while writing waits and stays unsaved; a failed write changes nothing', async () => {
+    const { engine, release } = slowEngine();
+    release();
+    const tab = new TabAnnotations(engine, 1 as DocumentId, 3);
+    await tab.addNote(0, { x: 0.1, y: 0.1 });
+    expect(tab.dirty).toBe(true);
+
+    // La escritura falla: el historial y el indicador siguen.
+    await expect(tab.save(async () => Promise.reject(new Error('disco lleno')))).rejects.toThrow(
+      'disco lleno',
+    );
+    expect(tab.done).toHaveLength(1);
+    expect(tab.dirty).toBe(true);
+
+    // Un cambio pedido mientras se escribe entra después: no se vacía con lo guardado.
+    let finish!: () => void;
+    const writing = new Promise<void>((resolve) => (finish = resolve));
+    let seen: unknown[] = [];
+    const saving = tab.save(async (changes) => {
+      seen = changes;
+      await writing;
+      return true;
+    });
+    await Promise.resolve();
+    const later = tab.addNote(1, { x: 0.2, y: 0.2 });
+    finish();
+    expect(await saving).toBe(true);
+    await later;
+    expect(seen).toHaveLength(1);
+    expect(tab.done).toHaveLength(1);
+    expect(tab.done[0]).toMatchObject([{ kind: 'create', mark: { page: 1 } }]);
+    expect(tab.dirty).toBe(true);
+
+    // Sin escribir (cancelado), nada cambia; escrito, el historial queda vacío y sin indicador.
+    expect(await tab.save(async () => false)).toBe(false);
+    expect(tab.done).toHaveLength(1);
+    expect(await tab.save(async () => true)).toBe(true);
+    expect(tab.done).toEqual([]);
+    expect(tab.undone).toEqual([]);
+    expect(tab.dirty).toBe(false);
+  });
+});

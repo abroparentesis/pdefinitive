@@ -25,10 +25,12 @@
   import { externalUrl } from '../platform/external';
   import {
     ReadError,
+    WriteError,
     type OpenedFile,
     type Platform,
     type PlatformTesting,
     type RecentFile,
+    type SaveResult,
     type SaveTarget,
   } from '../platform/platform';
   import { NOTE_RGB, TabAnnotations, type MarkRange } from './annotations/state.svelte';
@@ -97,6 +99,12 @@
   interface Notice {
     key: string;
     values?: Values;
+    /** Título, delante del texto (avisos de guardado, spec 002, «Aspecto»). */
+    title?: string;
+    /** Su acción: «Guardar como…» o «Descargar una copia». */
+    action?: { key: string; run: () => void };
+    /** Informativo (la copia descargada): se anuncia como estado, no como alerta. */
+    info?: boolean;
   }
 
   const mac = isMac();
@@ -133,6 +141,8 @@
   /** Enlace externo que espera confirmación (F-03). */
   let pendingLink = $state<string | null>(null);
   let firstPainted = true;
+  /** Gancho de pruebas (D-03): el siguiente guardado quita el cifrado antes de comprobar (CA14). */
+  let breakEncryption = false;
   /** Claves que se están abriendo, para no abrir dos veces el mismo fichero a la vez. No se pinta. */
   // eslint-disable-next-line svelte/prefer-svelte-reactivity -- no es estado de la interfaz
   const inFlight = new Set<string>();
@@ -158,6 +168,10 @@
   const nightKeys = $derived({
     theme: keyLabel('toggleTheme', platform.kind, i18n.locale, { mac }),
     invert: keyLabel('invertPages', platform.kind, i18n.locale, { mac }),
+  });
+  const saveKeys = $derived({
+    save: keyLabel('save', platform.kind, i18n.locale, { mac }),
+    saveAs: keyLabel('saveAs', platform.kind, i18n.locale, { mac }),
   });
   const editKeys = $derived({
     addNote: keyLabel('addNote', platform.kind, i18n.locale, { mac }),
@@ -683,6 +697,125 @@
     active.annotations.select(null);
   }
 
+  // --- Guardar (spec 002, F-11) ---
+
+  /** Texto del aviso de cada fallo de escritura; los demás, `save.other` («el fichero no ha cambiado»). */
+  const SAVE_KEYS: Partial<Record<string, string>> = {
+    read_only: 'save.read_only',
+    locked: 'save.locked',
+    permission_denied: 'save.permission_denied',
+    not_allowed: 'save.permission_denied',
+    disk_full: 'save.disk_full',
+    encryption: 'save.encryption',
+  };
+
+  const tabOf = (uid: number) => tabs.list.find((t) => t.uid === uid) ?? null;
+
+  /**
+   * Guardar (Ctrl+S) o Guardar como… (Ctrl+Mayús+S) una pestaña. Se llama sin `await` previo: la web
+   * pide el permiso o abre el selector con el gesto del usuario. Corre en la cola de cambios de la
+   * pestaña (`TabAnnotations.save`): lo que se pida mientras tanto no se pierde. Da `true` si la
+   * pestaña queda sin cambios por guardar.
+   */
+  async function save(uid: number, as: boolean): Promise<boolean> {
+    const tab = tabOf(uid);
+    if (!tab || tab.status !== 'open') return false;
+    // Lo escrito en el editor de nota, antes: entra en la cola delante del guardado.
+    if (tab === active) viewer?.applyNote();
+    const out: { result: SaveResult | null; nothing: boolean } = { result: null, nothing: false };
+    let saved: boolean;
+    try {
+      saved = await tab.annotations.save(async (changes) => {
+        if (!as && changes.length === 0) {
+          out.nothing = true;
+          return false;
+        }
+        const current = tabOf(uid);
+        if (!current || current.status !== 'open') return false;
+        const test = breakEncryption ? { breakEncryption: true } : {};
+        breakEncryption = false;
+        const produce = () => engine.saveChanges(current.docId, changes, test);
+        const result = as
+          ? await platform.saveAs(current.file, produce)
+          : await platform.save(current.file, produce);
+        if (!result) return false; // Guardar como… cancelado
+        out.result = result;
+        adoptFile(uid, result.file);
+        try {
+          await engine.markSaved(current.docId, result.data);
+        } catch {
+          // El fichero está escrito, pero el motor sigue en lo anterior: los cambios se quedan, y el
+          // siguiente Guardar los escribe todos otra vez (nunca un anexo sin los de este).
+          return false;
+        }
+        return true;
+      });
+    } catch (error) {
+      saveFailed(uid, error);
+      return false;
+    }
+    if (out.nothing) return true;
+    const result = out.result;
+    if (!result) return false;
+    if (result.downloaded)
+      notice = { key: 'save.downloaded', values: { name: result.downloaded }, info: true };
+    else if (notice?.title) notice = null; // el aviso de un guardado anterior que falló
+    return saved;
+  }
+
+  /** La pestaña pasa al fichero escrito: su marca nueva y, con Guardar como…, su nombre y su reciente. */
+  function adoptFile(uid: number, file: SaveTarget): void {
+    const tab = tabOf(uid);
+    if (!tab) return;
+    const moved = file.key !== tab.key;
+    replaceTab(uid, { key: file.key, name: file.name, file });
+    if (!moved) return;
+    const updated = tabOf(uid);
+    if (updated) persist(updated);
+    void lastSave.then(refreshRecents);
+  }
+
+  /** El aviso de un guardado que no escribió: qué pasó y, si se puede, otra salida (spec 002, CA12 y
+   *  CA13). El documento sigue abierto con sus cambios. */
+  function saveFailed(uid: number, error: unknown): void {
+    const name = tabOf(uid)?.name ?? '';
+    const code = error instanceof WriteError || error instanceof EngineError ? error.code : 'other';
+    const saveAs = { key: 'save.save_as', run: () => void save(uid, true) };
+    if (code === 'changed') {
+      notice = { title: 'save.changed_title', key: 'save.changed', values: { name }, action: saveAs };
+      return;
+    }
+    // En la web, si escribir en el fichero falla, una copia descargada; en el escritorio, otro destino.
+    const action =
+      code === 'encryption' || code === 'not_a_pdf'
+        ? undefined
+        : platform.downloadCopy
+          ? { key: 'save.download', run: () => void downloadCopy(uid) }
+          : saveAs;
+    notice = { title: 'save.failed', key: SAVE_KEYS[code] ?? 'save.other', values: { name }, action };
+  }
+
+  /** Descarga una copia con los cambios, sin que cuente como guardado (web, CA13). */
+  async function downloadCopy(uid: number): Promise<void> {
+    const tab = tabOf(uid);
+    if (!tab || tab.status !== 'open' || !platform.downloadCopy) return;
+    try {
+      await tab.annotations.settled();
+      const changes = tab.annotations.saveChanges();
+      await platform.downloadCopy(tab.file, () => engine.saveChanges(tab.docId, changes));
+      notice = { key: 'save.copy_downloaded', values: { name: tab.name }, info: true };
+    } catch (error) {
+      saveFailed(uid, error);
+    }
+  }
+
+  /** La acción del aviso: se quita el aviso y se hace, en el mismo clic (el selector lo necesita). */
+  function runNoticeAction(): void {
+    const action = notice?.action;
+    notice = null;
+    action?.run();
+  }
+
   // --- Teclado (tabla de atajos, T-09) ---
 
   /** Dónde está el foco, para los ámbitos de la tabla de atajos. */
@@ -792,10 +925,11 @@
         event.preventDefault();
         toggleInvert();
         break;
-      // Guardar llega en el tramo 3; mientras, Ctrl+S no abre el «Guardar página» del navegador.
+      // Guardar y Guardar como… (F-11); nunca el «Guardar página» del navegador.
       case 'save':
       case 'saveAs':
         event.preventDefault();
+        if (active) void save(active.uid, action === 'saveAs');
         break;
       case 'undo':
         event.preventDefault();
@@ -940,6 +1074,7 @@
           },
           writeOpfs: (name: string, bytes: number[]) => testing().writeOpfs(name, new Uint8Array(bytes)),
           failNextWrite: (kind: 'permission' | 'quota') => testing().failNextWrite(kind),
+          breakEncryption: () => (breakEncryption = true),
           savedPosition: async () => {
             const key = active?.key;
             if (!key) return null;
@@ -995,9 +1130,13 @@
             role="tab"
             class="tab-name"
             aria-selected={tab.uid === tabs.active}
-            title={tab.name}
+            title={tab.annotations.dirty ? `${tab.name} · ${t('tabs.unsaved')}` : tab.name}
             onclick={() => activate(tab.uid, false)}
           >
+            {#if tab.annotations.dirty}
+              <!-- Cambios sin guardar (spec 002, «Aspecto»): un punto de acento de 8 px con su ayuda. -->
+              <span class="unsaved" title={t('tabs.unsaved')} aria-hidden="true"></span>
+            {/if}
             {tab.name}
           </button>
           <button
@@ -1042,6 +1181,10 @@
       ontheme={setTheme}
       oninvert={toggleInvert}
       canClose={active !== null}
+      {saveKeys}
+      canSave={active?.status === 'open' && active.annotations.dirty}
+      onsave={() => active && void save(active.uid, false)}
+      onsaveas={() => active && void save(active.uid, true)}
       {editKeys}
       canUndo={active?.status === 'open' && active.annotations.canUndo}
       canRedo={active?.status === 'open' && active.annotations.canRedo}
@@ -1059,9 +1202,20 @@
   </header>
 
   {#if notice}
-    <div class="notice" role="alert">
-      <span>{t(notice.key, notice.values)}</span>
-      <button type="button" onclick={() => (notice = null)} aria-label={t('notice.dismiss')}>
+    <div class="notice" class:info={notice.info} role={notice.info ? 'status' : 'alert'}>
+      <span class="notice-text">
+        {#if notice.title}<strong>{t(notice.title, notice.values)}</strong>{/if}
+        {t(notice.key, notice.values)}
+      </span>
+      {#if notice.action}
+        <button type="button" class="notice-action" onclick={runNoticeAction}>{t(notice.action.key)}</button>
+      {/if}
+      <button
+        type="button"
+        class="notice-close"
+        onclick={() => (notice = null)}
+        aria-label={t('notice.dismiss')}
+      >
         <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
           <path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
         </svg>
@@ -1260,6 +1414,15 @@
     text-overflow: ellipsis;
     white-space: nowrap;
   }
+  .unsaved {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--accent);
+    vertical-align: middle;
+  }
   .tab-close {
     display: grid;
     place-items: center;
@@ -1285,13 +1448,33 @@
     color: var(--error-text);
     flex-shrink: 0;
   }
-  .notice button {
+  .notice.info {
+    background: var(--surface);
+    color: var(--text);
+    border-bottom: 1px solid var(--border);
+  }
+  .notice-text {
+    flex: 1;
+  }
+  .notice-text strong {
+    margin-right: 0.4rem;
+  }
+  .notice-close {
     display: grid;
     place-items: center;
     padding: 0.3rem;
     border: 0;
     background: transparent;
     color: inherit;
+  }
+  .notice-action {
+    flex: none;
+    padding: 0.25rem 0.7rem;
+    border: 1px solid currentColor;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
   }
   .main {
     position: relative;

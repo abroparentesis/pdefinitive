@@ -1,0 +1,355 @@
+// Spec 002, tramo 3 (T-20): guardar desde la interfaz. Ctrl+S y Guardar del menú escriben en el fichero
+// (Chromium, por File System Access sobre un fichero del OPFS) o descargan una copia que cuenta como
+// guardado (Firefox y WebKit); Ctrl+Shift+S, Guardar como. Lo escrito se lee con pdf.js y en sus bytes.
+import { createHash } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { KNOWN_LINE, SIGNED } from '../../tools/generate-fixtures.mjs';
+import { verifySignatures } from '../../tools/verify-signature.mjs';
+import {
+  LINE,
+  TEXTO,
+  activeName,
+  annotationsIn,
+  dragLine,
+  history,
+  noteEditor,
+  noteField,
+  opfsBytes,
+  saveByUser,
+  savedNotes,
+  selectRun,
+  unsaved,
+} from './annotate';
+import {
+  FIXTURES,
+  HAS_CORPUS,
+  THOUSAND_PAGES,
+  expect,
+  openPainted,
+  recordFigure,
+  searchBox,
+  test,
+  textRun,
+  viewer,
+  waitPainted,
+  type HarnessWindow,
+} from './base';
+
+const sha256 = (data: Uint8Array) => createHash('sha256').update(data).digest('hex');
+const startsWith = (data: Uint8Array, prefix: Uint8Array) =>
+  data.length > prefix.length && Buffer.from(data.subarray(0, prefix.length)).equals(Buffer.from(prefix));
+const activeTab = (page: import('@playwright/test').Page) => page.getByRole('tab', { selected: true });
+const menuItem = (page: import('@playwright/test').Page, name: RegExp) =>
+  page.getByRole('menuitem', { name });
+
+/** Las formas en que un texto puede quedar en los bytes de un PDF: literal (UTF-8 y PDFDocEncoding),
+ *  UTF-16BE, y cada una en hexadecimal (CA8). */
+function forms(text: string): Buffer[] {
+  const raw = [Buffer.from(text, 'utf8'), Buffer.from(text, 'latin1'), Buffer.from(text, 'utf16le').swap16()];
+  return raw.flatMap((b) => [
+    b,
+    Buffer.from(b.toString('hex')),
+    Buffer.from(b.toString('hex').toUpperCase()),
+  ]);
+}
+const holds = (data: Uint8Array, text: string) => forms(text).some((f) => Buffer.from(data).includes(f));
+
+/** Las anotaciones del documento de la pestaña activa en una página, como las da el motor. */
+const engineKinds = (page: import('@playwright/test').Page, index = 0) =>
+  page.evaluate(async (i) => {
+    const h = (window as unknown as HarnessWindow).__harness;
+    return (await h.engine.annotations(h.docId()!, i)).map((a) => a.subtype);
+  }, index);
+
+test('CA8, CA10 (fixture), CA15 and CA22: Ctrl+S and Save in the menu write the original bytes plus an annex; the indicator comes and goes; nothing left to undo; it reopens with the annotations', async ({
+  page,
+  tmp,
+  browserName,
+}) => {
+  const original = new Uint8Array(readFileSync(TEXTO));
+  await page.goto('/?harness');
+  await openPainted(page, TEXTO);
+  await expect(unsaved(page)).toHaveCount(0);
+  // Sin cambios, Guardar está desactivado en el menú; Guardar como, no.
+  await page.getByRole('button', { name: 'Menú' }).click();
+  await expect(menuItem(page, /^Guardar(?! como)/)).toBeDisabled();
+  await expect(menuItem(page, /^Guardar como…/)).toBeEnabled();
+  await page.keyboard.press('Escape');
+
+  // CA15: el punto aparece con el primer cambio, con su ayuda.
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await expect(unsaved(page)).toBeVisible();
+  const first = await saveByUser(page);
+  await expect(unsaved(page)).toHaveCount(0);
+  if (browserName !== 'chromium')
+    await expect(page.getByRole('status').filter({ hasText: 'Se ha descargado' })).toHaveText(
+      'Se ha descargado una copia con tus anotaciones: texto.pdf. El original no cambia.',
+    );
+  expect(startsWith(first, original), 'el original, intacto al principio').toBe(true);
+  const annex = first.length - original.length;
+  recordFigure(browserName, 'ca10-anexo-fixture', { original: original.length, saved: first.length, annex });
+  expect(annex).toBeLessThan(16 * 1024);
+  expect((await annotationsIn(first))[0].map((a) => a.subtype)).toEqual(['Highlight']);
+  // CA22: tras guardar no queda nada que deshacer.
+  expect(await history(page)).toEqual({ undo: 0, redo: 0 });
+  await page.getByRole('button', { name: 'Menú' }).click();
+  await expect(menuItem(page, /^Deshacer/)).toBeDisabled();
+  await page.keyboard.press('Escape');
+
+  // Otro cambio: vuelve el punto; Guardar del menú añade otro anexo y deja intacto el primero.
+  await dragLine(page, 1, LINE(2));
+  await page.keyboard.press('u');
+  await expect(unsaved(page)).toBeVisible();
+  const second = await saveByUser(page, 'menu');
+  await expect(unsaved(page)).toHaveCount(0);
+  expect(startsWith(second, first), 'el primer anexo, intacto').toBe(true);
+  expect((await annotationsIn(second))[0].map((a) => a.subtype)).toEqual(['Highlight', 'Underline']);
+
+  // Se reabre en la app con las anotaciones.
+  const path = join(tmp, 'guardado.pdf');
+  writeFileSync(path, second);
+  await page.keyboard.press('Alt+W');
+  await openPainted(page, path);
+  await expect.poll(() => engineKinds(page)).toEqual(['Highlight', 'Underline']);
+});
+
+test('CA8 and CA4: what is created and deleted before saving never reaches the file, not even hidden; a kept note goes to /Contents with its Popup and no /T', async ({
+  page,
+}) => {
+  const secret = 'Nota borrada: confidencial ñ €';
+  await page.goto('/?harness');
+  await openPainted(page, TEXTO);
+
+  // Un resaltado con nota, creado y borrado con la interfaz.
+  await dragLine(page, 1, LINE(3));
+  await page.keyboard.press('n');
+  await expect(noteField(page)).toBeFocused();
+  await page.keyboard.type(secret);
+  await page.keyboard.press('Control+Enter');
+  await expect(noteEditor(page)).toHaveCount(0);
+  const created = await page.evaluate(async () => {
+    const [change] = await (window as unknown as HarnessWindow).__harness.changes();
+    return change.kind === 'create' ? change.annotation.name : null;
+  });
+  expect(created).toMatch(/^pdefinitive-/);
+  await textRun(page, 1, LINE(3)).click();
+  await page.keyboard.press('Delete');
+  await expect.poll(() => engineKinds(page)).toEqual([]);
+
+  // Otro, con su nota, que sí se guarda.
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('n');
+  await page.keyboard.type('Nota que se guarda');
+  await page.keyboard.press('Control+Enter');
+  await expect(noteEditor(page)).toHaveCount(0);
+
+  const saved = await saveByUser(page);
+  const notes = await savedNotes(page, 1, saved);
+  expect(notes.map((a) => [a.subtype, a.contents])).toEqual([
+    ['Highlight', 'Nota que se guarda'],
+    ['Popup', 'Nota que se guarda'],
+  ]);
+  expect(notes.map((a) => a.title)).toEqual(['', '']);
+  expect(notes[0].popupRef).toBe(notes[1].id);
+  expect(holds(saved, created!), 'el /NM de lo borrado').toBe(false);
+  expect(holds(saved, secret), 'el texto de la nota borrada').toBe(false);
+  expect(holds(saved, 'Nota que se guarda'), 'la comprobación encuentra lo que sí está').toBe(true);
+});
+
+test('CA9: Save as writes to the new destination; the original keeps its hash; the tab and the recent file move to the new one (Chromium, OPFS) or a copy is downloaded (Firefox, WebKit)', async ({
+  page,
+  browserName,
+}) => {
+  const original = new Uint8Array(readFileSync(TEXTO));
+  await page.goto('/?harness');
+  await openPainted(page, TEXTO);
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await expect(unsaved(page)).toBeVisible();
+
+  if (browserName === 'chromium') {
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('texto.pdf'));
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.saveAsTarget('copia.pdf'));
+    await page.keyboard.press('Control+Shift+S');
+    await expect(activeTab(page)).toHaveText('copia.pdf');
+    await expect(viewer(page)).toHaveAttribute('aria-label', 'Documento copia.pdf');
+    await expect(unsaved(page)).toHaveCount(0);
+    expect(sha256((await opfsBytes(page, 'texto.pdf'))!)).toBe(sha256(original));
+    const copy = (await opfsBytes(page, 'copia.pdf'))!;
+    expect(startsWith(copy, original)).toBe(true);
+    expect((await annotationsIn(copy))[0].map((a) => a.subtype)).toEqual(['Highlight']);
+    const recents = await page.evaluate(async () =>
+      (await (window as unknown as HarnessWindow).__harness.platform.recentFiles()).map((e) => e.name),
+    );
+    expect(recents[0]).toBe('copia.pdf');
+    // Lo siguiente se guarda en la copia.
+    await dragLine(page, 1, LINE(2));
+    await page.keyboard.press('u');
+    await page.keyboard.press('Control+S');
+    await expect(unsaved(page)).toHaveCount(0);
+    expect((await annotationsIn((await opfsBytes(page, 'copia.pdf'))!))[0]).toHaveLength(2);
+    expect(sha256((await opfsBytes(page, 'texto.pdf'))!)).toBe(sha256(original));
+  } else {
+    const [download] = await Promise.all([
+      page.waitForEvent('download'),
+      page.keyboard.press('Control+Shift+S'),
+    ]);
+    expect(download.suggestedFilename()).toBe('texto.pdf');
+    const copy = new Uint8Array(readFileSync((await download.path())!));
+    expect(startsWith(copy, original)).toBe(true);
+    expect((await annotationsIn(copy))[0].map((a) => a.subtype)).toEqual(['Highlight']);
+    await expect(page.getByRole('status').filter({ hasText: 'Se ha descargado' })).toContainText(
+      'El original no cambia.',
+    );
+    await expect(activeTab(page)).toHaveText('texto.pdf');
+    await expect(unsaved(page)).toHaveCount(0);
+    expect(sha256(new Uint8Array(readFileSync(TEXTO)))).toBe(sha256(original));
+  }
+});
+
+test('CA13: with OPFS, a refused permission or a full quota leaves the file as it was, says so and offers a downloaded copy; a file changed outside is not written and Save as is offered', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'File System Access y OPFS: Chromium');
+  const original = new Uint8Array(readFileSync(TEXTO));
+  await page.goto('/?harness');
+  await openPainted(page, TEXTO);
+  await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('texto.pdf'));
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await expect(unsaved(page)).toBeVisible();
+  const alert = page.getByRole('alert');
+
+  // Permiso denegado y cuota agotada (simulados): el fichero, igual; el documento, con sus cambios.
+  for (const [kind, text] of [
+    ['permission', 'No hay permiso para escribir en el fichero.'],
+    ['quota', 'No queda espacio en el disco.'],
+  ] as const) {
+    await page.evaluate((k) => (window as unknown as HarnessWindow).__harness.failNextWrite(k), kind);
+    await page.keyboard.press('Control+S');
+    await expect(alert).toContainText('No se ha guardado «texto.pdf».');
+    await expect(alert).toContainText(text);
+    await expect(alert.getByRole('button', { name: 'Descargar una copia' })).toBeVisible();
+    expect(sha256((await opfsBytes(page, 'texto.pdf'))!), kind).toBe(sha256(original));
+    await expect(unsaved(page)).toBeVisible();
+    expect(await history(page)).toEqual({ undo: 1, redo: 0 });
+  }
+  // La copia descargada lleva los cambios; el fichero y el indicador no cambian.
+  const [download] = await Promise.all([
+    page.waitForEvent('download'),
+    alert.getByRole('button', { name: 'Descargar una copia' }).click(),
+  ]);
+  expect(download.suggestedFilename()).toBe('texto.pdf');
+  const copy = new Uint8Array(readFileSync((await download.path())!));
+  expect((await annotationsIn(copy))[0].map((a) => a.subtype)).toEqual(['Highlight']);
+  expect(sha256((await opfsBytes(page, 'texto.pdf'))!)).toBe(sha256(original));
+  await expect(unsaved(page)).toBeVisible();
+
+  // Cambiado fuera (otro tamaño): Guardar avisa y no escribe; Guardar como… escribe en otro fichero.
+  const outside = [...original, ...new TextEncoder().encode('\n% cambiado fuera\n')];
+  await page.evaluate(
+    (bytes) => (window as unknown as HarnessWindow).__harness.writeOpfs('texto.pdf', bytes),
+    outside,
+  );
+  await page.keyboard.press('Control+S');
+  await expect(alert).toContainText('«texto.pdf» ha cambiado fuera de la app.');
+  await expect(alert).toContainText('No se ha escrito nada');
+  expect(Array.from((await opfsBytes(page, 'texto.pdf'))!)).toEqual(outside);
+  await expect(unsaved(page)).toBeVisible();
+  await page.evaluate(() => (window as unknown as HarnessWindow).__harness.saveAsTarget('copia.pdf'));
+  await alert.getByRole('button', { name: 'Guardar como…' }).click();
+  await expect(activeTab(page)).toHaveText('copia.pdf');
+  await expect(unsaved(page)).toHaveCount(0);
+  expect((await annotationsIn((await opfsBytes(page, 'copia.pdf'))!))[0].map((a) => a.subtype)).toEqual([
+    'Highlight',
+  ]);
+  expect(Array.from((await opfsBytes(page, 'texto.pdf'))!)).toEqual(outside);
+});
+
+test('CA11 and CA4: the signed fixture with a highlight and its note, saved by OPFS with the note editor still open: the signature stays valid and pdf.js reads the new annotations', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(browserName !== 'chromium', 'guardado por OPFS: Chromium');
+  const path = join(FIXTURES, 'firmado.pdf');
+  const original = new Uint8Array(readFileSync(path));
+  const certificate = readFileSync(join(FIXTURES, 'firma-prueba.crt.pem'), 'utf8');
+  await page.goto('/?harness');
+  await openPainted(page, path);
+  await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('firmado.pdf'));
+  await dragLine(page, 1, SIGNED.lines[1][1]);
+  await page.keyboard.press('n');
+  await expect(noteField(page)).toBeFocused();
+  await page.keyboard.type('Nota después de firmar');
+  // Ctrl+S con el editor abierto: primero se aplica lo escrito.
+  await page.keyboard.press('Control+S');
+  await expect(noteEditor(page)).toHaveCount(0);
+  await expect(unsaved(page)).toHaveCount(0);
+  const saved = (await opfsBytes(page, 'firmado.pdf'))!;
+  const [signature, ...more] = verifySignatures(saved, { certificate });
+  expect(more).toEqual([]);
+  expect(signature.problems).toEqual([]);
+  expect(signature.valid).toBe(true);
+  expect(signature.signedRevisionLength).toBe(original.length);
+  recordFigure(browserName, 'ca11-firma', {
+    valid: signature.valid,
+    signedRevisionLength: signature.signedRevisionLength,
+    appendedBytes: signature.appendedBytes,
+  });
+  const notes = await savedNotes(page, 1, saved);
+  expect(notes.filter((a) => a.subtype !== 'Widget').map((a) => [a.subtype, a.contents, a.title])).toEqual([
+    ['Highlight', 'Nota después de firmar', ''],
+    ['Popup', 'Nota después de firmar', ''],
+  ]);
+});
+
+test('CA10: the 1,000-page PDF gone through, searched and highlighted saves an annex under 64 KB', async ({
+  page,
+  browserName,
+}) => {
+  test.skip(!HAS_CORPUS, 'sin corpus');
+  test.skip(browserName !== 'chromium', 'CA10 en la web: Chromium (tasks.md, «Reparto en Playwright»)');
+  test.setTimeout(150_000);
+  const original = new Uint8Array(readFileSync(THOUSAND_PAGES));
+  await page.goto('/?harness');
+  await openPainted(page, THOUSAND_PAGES);
+  // Recorrido entero, a saltos de una vigésima parte del documento, hasta la última página.
+  for (let k = 1; k <= 20; k++) {
+    await viewer(page).evaluate((v, f) => (v.scrollTop = (v.scrollHeight - v.clientHeight) * f), k / 20);
+    await page.waitForTimeout(150);
+  }
+  const last = await page.evaluate(() => (window as unknown as HarnessWindow).__harness.tabs()[0].page + 1);
+  await waitPainted(page, last);
+  // Una búsqueda que recorre todas las páginas.
+  await searchBox(page).fill('caballero');
+  await page.keyboard.press('Enter');
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as HarnessWindow).__harness.search()?.done), {
+      timeout: 60_000,
+    })
+    .toBe(true);
+  expect(
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.search()!.count),
+  ).toBeGreaterThan(100);
+  await page.keyboard.press('Escape');
+  // Un resaltado en la página que se ve.
+  const current = await page.evaluate(
+    () => (window as unknown as HarnessWindow).__harness.tabs()[0].page + 1,
+  );
+  await selectRun(page, page.locator(`[data-text-layer="${current}"] > span`).first());
+  await page.keyboard.press('h');
+  await expect(unsaved(page)).toBeVisible();
+  const saved = await saveByUser(page);
+  expect(startsWith(saved, original)).toBe(true);
+  const annex = saved.length - original.length;
+  recordFigure(browserName, 'ca10-anexo-mil-paginas', {
+    original: original.length,
+    saved: saved.length,
+    annex,
+  });
+  expect(annex).toBeLessThan(64 * 1024);
+  expect(await activeName(page)).toBe('pdf-cervantes-mil-paginas.pdf');
+});

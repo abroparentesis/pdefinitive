@@ -17,6 +17,10 @@
     oninvert,
     canClose,
     editKeys,
+    saveKeys,
+    canSave = false,
+    onsave,
+    onsaveas,
     canUndo = false,
     canRedo = false,
     onundo,
@@ -44,6 +48,12 @@
     oninvert: () => void;
     /** Hay un documento abierto: la vista y cerrar pestaña se pueden usar. */
     canClose: boolean;
+    /** Atajos de Guardar y Guardar como… (spec 002, F-11). */
+    saveKeys: { save: KeyLabel; saveAs: KeyLabel };
+    /** La pestaña activa tiene cambios sin guardar. Guardar como… se puede con cualquier documento. */
+    canSave?: boolean;
+    onsave: () => void;
+    onsaveas: () => void;
     /** Atajos de Añadir nota, Deshacer y Rehacer (spec 002). */
     editKeys: { addNote: KeyLabel; undo: KeyLabel; redo: KeyLabel };
     /** Hay algo que deshacer o rehacer en la pestaña activa: si no, la entrada va desactivada. */
@@ -214,6 +224,26 @@
           </div>
         {/if}
       </div>
+      <div role="separator"></div>
+      <!-- Guardar y Guardar como… (spec 002, «Aspecto»). -->
+      <button
+        type="button"
+        role="menuitem"
+        aria-keyshortcuts={saveKeys.save.aria}
+        disabled={!canSave}
+        onclick={() => run(onsave)}
+      >
+        <span>{t('menu.save')}</span><kbd>{saveKeys.save.text}</kbd>
+      </button>
+      <button
+        type="button"
+        role="menuitem"
+        aria-keyshortcuts={saveKeys.saveAs.aria}
+        disabled={!canClose}
+        onclick={() => run(onsaveas)}
+      >
+        <span>{t('menu.save_as')}</span><kbd>{saveKeys.saveAs.text}</kbd>
+      </button>
       <div role="separator"></div>
       <!-- Añadir nota, Deshacer y Rehacer (spec 002, «Aspecto»). -->
       <button

@@ -12,6 +12,7 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
   es: {
     'tabs.label': 'Documentos abiertos',
     'tabs.close': 'Cerrar «{name}»',
+    'tabs.unsaved': 'Cambios sin guardar',
     'menu.label': 'Menú',
     'menu.open': 'Abrir…',
     'menu.recent': 'Recientes',
@@ -29,6 +30,8 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'menu.undo': 'Deshacer',
     'menu.redo': 'Rehacer',
     'menu.add_note': 'Añadir nota',
+    'menu.save': 'Guardar',
+    'menu.save_as': 'Guardar como…',
     'search.label': 'Buscar en el documento',
     'search.placeholder': 'Buscar',
     'search.count': '{current} de {total}',
@@ -126,6 +129,24 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'error.unknown': 'No se pudo abrir «{name}».',
     'error.annotate': 'No se pudo cambiar la anotación.',
     'error.page': 'No se pudo pintar la página {number}.',
+    'save.failed': 'No se ha guardado «{name}».',
+    'save.read_only': 'El fichero es de solo lectura. Tus cambios siguen aquí, sin guardar.',
+    'save.locked':
+      'Otra aplicación tiene el fichero abierto. Ciérralo allí y vuelve a guardar, o guarda tus cambios en otro fichero.',
+    'save.permission_denied':
+      'No hay permiso para escribir en el fichero. Tus cambios siguen aquí, sin guardar.',
+    'save.disk_full': 'No queda espacio en el disco. El fichero no ha cambiado y tus cambios siguen aquí.',
+    'save.encryption':
+      'No se puede conservar la contraseña del documento, y nunca se guarda una copia sin ella. El fichero no ha cambiado.',
+    'save.other': 'Algo falló al escribir. El fichero no ha cambiado y tus cambios siguen aquí.',
+    'save.changed_title': '«{name}» ha cambiado fuera de la app.',
+    'save.changed':
+      'Otra aplicación lo modificó desde que lo abriste o lo guardaste. No se ha escrito nada: guarda tus cambios en otro fichero.',
+    'save.downloaded': 'Se ha descargado una copia con tus anotaciones: {name}. El original no cambia.',
+    'save.copy_downloaded':
+      'Se ha descargado una copia con tus anotaciones: {name}. El fichero no ha cambiado.',
+    'save.save_as': 'Guardar como…',
+    'save.download': 'Descargar una copia',
     'key.ctrl': 'Ctrl',
     'key.shift': 'Mayús',
     'key.alt': 'Alt',
@@ -139,6 +160,7 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
   en: {
     'tabs.label': 'Open documents',
     'tabs.close': 'Close “{name}”',
+    'tabs.unsaved': 'Unsaved changes',
     'menu.label': 'Menu',
     'menu.open': 'Open…',
     'menu.recent': 'Recent',
@@ -156,6 +178,8 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'menu.undo': 'Undo',
     'menu.redo': 'Redo',
     'menu.add_note': 'Add note',
+    'menu.save': 'Save',
+    'menu.save_as': 'Save as…',
     'search.label': 'Search the document',
     'search.placeholder': 'Search',
     'search.count': '{current} of {total}',
@@ -253,6 +277,25 @@ export const CATALOGS: Readonly<Record<Locale, Catalog>> = {
     'error.unknown': 'Could not open “{name}”.',
     'error.annotate': 'Could not change the annotation.',
     'error.page': 'Could not render page {number}.',
+    'save.failed': '“{name}” was not saved.',
+    'save.read_only': 'The file is read-only. Your changes are still here, unsaved.',
+    'save.locked':
+      'Another app has the file open. Close it there and save again, or save your changes to another file.',
+    'save.permission_denied':
+      'There is no permission to write to the file. Your changes are still here, unsaved.',
+    'save.disk_full': 'The disk is full. The file has not changed and your changes are still here.',
+    'save.encryption':
+      'The document’s password cannot be kept, and a copy without it is never saved. The file has not changed.',
+    'save.other': 'Something failed while writing. The file has not changed and your changes are still here.',
+    'save.changed_title': '“{name}” has changed outside the app.',
+    'save.changed':
+      'Another app modified it since you opened or saved it. Nothing has been written: save your changes to another file.',
+    'save.downloaded':
+      'A copy with your annotations has been downloaded: {name}. The original does not change.',
+    'save.copy_downloaded':
+      'A copy with your annotations has been downloaded: {name}. The file has not changed.',
+    'save.save_as': 'Save as…',
+    'save.download': 'Download a copy',
     'key.ctrl': 'Ctrl',
     'key.shift': 'Shift',
     'key.alt': 'Alt',

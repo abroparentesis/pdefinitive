@@ -1,6 +1,6 @@
 /**
  * Ayudas de los tests de anotar (spec 002): la paleta, las pastillas, los píxeles de la pantalla y lo
- * guardado leído con pdf.js. Las usan anotar.spec.ts y notas.spec.ts.
+ * guardado leído con pdf.js. Las usan anotar.spec.ts, notas.spec.ts y guardar.spec.ts.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -114,8 +114,9 @@ export interface Saved {
   contents: string;
 }
 
-/** Bytes del documento de la vista, guardado con el `save` de H0, cuando terminan los cambios ya
- *  pedidos a la pestaña (cerrar una nota, Ctrl+Z…). */
+/** Lo que se guardaría ahora, sin escribirlo: los cambios netos de la pestaña aplicados por el motor a
+ *  los bytes guardados (D-02), cuando terminan los cambios ya pedidos (cerrar una nota, Ctrl+Z…). Para
+ *  leer lo guardado a mitad de un test sin vaciar el historial. */
 export async function savedBytes(page: Page): Promise<Uint8Array> {
   const bytes = await page.evaluate(async () => {
     const h = (window as unknown as HarnessWindow).__harness;
@@ -124,9 +125,58 @@ export async function savedBytes(page: Page): Promise<Uint8Array> {
   return new Uint8Array(bytes);
 }
 
-/** Las anotaciones visibles de cada página de lo guardado (sin `Popup` ni ocultas), leídas con pdf.js. */
-export async function savedAnnotations(page: Page, pages: number[] = [1]): Promise<Saved[][]> {
-  const task = getDocument({ data: await savedBytes(page), standardFontDataUrl: PDFJS_FONTS });
+/** El indicador de cambios sin guardar de la pestaña activa (spec 002, «Aspecto»). */
+export const unsaved = (page: Page) =>
+  page.getByRole('tab', { selected: true }).getByTitle('Cambios sin guardar', { exact: true });
+
+const browserOf = (page: Page) => page.context().browser()!.browserType().name();
+
+/** Nombre de la pestaña activa. */
+export const activeName = (page: Page) =>
+  page.evaluate(() => {
+    const h = (window as unknown as HarnessWindow).__harness;
+    return h.tabs().find((t) => t.docId === h.docId())!.name;
+  });
+
+/** Los bytes de un fichero del OPFS (Chromium). */
+export async function opfsBytes(page: Page, name: string): Promise<Uint8Array | null> {
+  const bytes = await page.evaluate((n) => (window as unknown as HarnessWindow).__harness.opfsBytes(n), name);
+  return bytes && new Uint8Array(bytes);
+}
+
+/**
+ * Guarda la pestaña activa como el usuario (Ctrl+S, o Guardar del menú) y da lo escrito (F-11): en
+ * Chromium, en un fichero del OPFS con su nombre, que la pestaña toma antes como suyo (`useOpfs`); en
+ * Firefox y WebKit, la copia descargada. Espera a que se quite el indicador.
+ */
+export async function saveByUser(page: Page, via: 'keys' | 'menu' = 'keys'): Promise<Uint8Array> {
+  const name = await activeName(page);
+  const save = async () => {
+    if (via === 'keys') await page.keyboard.press('Control+S');
+    else {
+      await page.getByRole('button', { name: 'Menú' }).click();
+      await page.getByRole('menuitem', { name: /^Guardar(?! como)/ }).click();
+    }
+  };
+  if (browserOf(page) === 'chromium') {
+    await page.evaluate((n) => (window as unknown as HarnessWindow).__harness.useOpfs(n), name);
+    await save();
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as HarnessWindow).__harness.dirty()))
+      .toBe(false);
+    return (await opfsBytes(page, name))!;
+  }
+  const [download] = await Promise.all([page.waitForEvent('download'), save()]);
+  expect(download.suggestedFilename()).toBe(name);
+  await expect
+    .poll(() => page.evaluate(() => (window as unknown as HarnessWindow).__harness.dirty()))
+    .toBe(false);
+  return new Uint8Array(readFileSync((await download.path())!));
+}
+
+/** Las anotaciones visibles de cada página de unos bytes (sin `Popup` ni ocultas), leídas con pdf.js. */
+export async function annotationsIn(data: Uint8Array, pages: number[] = [1]): Promise<Saved[][]> {
+  const task = getDocument({ data: data.slice(), standardFontDataUrl: PDFJS_FONTS });
   try {
     const pdf = await task.promise;
     const out: Saved[][] = [];
@@ -149,6 +199,15 @@ export async function savedAnnotations(page: Page, pages: number[] = [1]): Promi
   } finally {
     await task.destroy();
   }
+}
+
+/** Las anotaciones de lo guardado: lo que se guardaría (`engine`) o lo escrito con Ctrl+S. */
+export async function savedAnnotations(
+  page: Page,
+  pages: number[] = [1],
+  source: 'engine' | 'ctrl+s' = 'engine',
+): Promise<Saved[][]> {
+  return annotationsIn(source === 'engine' ? await savedBytes(page) : await saveByUser(page), pages);
 }
 
 /** Caja de la línea conocida según pdf.js en el fixture: izquierda, derecha y base, en puntos. */
@@ -214,9 +273,16 @@ export interface SavedNote {
   parentRect: number[] | null;
 }
 
-/** Las anotaciones visibles de una página de lo guardado, con sus `Popup` (pdf.js los pone al final). */
-export async function savedNotes(page: Page, pageNumber = 1): Promise<SavedNote[]> {
-  const task = getDocument({ data: await savedBytes(page), standardFontDataUrl: PDFJS_FONTS });
+/** Las anotaciones visibles de una página de lo guardado, con sus `Popup` (pdf.js los pone al final):
+ *  lo que se guardaría (`engine`), lo escrito con Ctrl+S o unos bytes dados. */
+export async function savedNotes(
+  page: Page,
+  pageNumber = 1,
+  source: 'engine' | 'ctrl+s' | Uint8Array = 'engine',
+): Promise<SavedNote[]> {
+  const data =
+    source === 'engine' ? await savedBytes(page) : source === 'ctrl+s' ? await saveByUser(page) : source;
+  const task = getDocument({ data: data.slice(), standardFontDataUrl: PDFJS_FONTS });
   try {
     const list = await (await (await task.promise).getPage(pageNumber)).getAnnotations();
     return list

@@ -57,6 +57,11 @@
     onclose(result);
   }
 
+  /** Aplica lo escrito y cierra, como «Listo» (Guardar con el editor abierto, spec 002, F-11). */
+  export function apply(): void {
+    close(value, true);
+  }
+
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === 'Enter' && (mac ? event.metaKey : event.ctrlKey)) {
       event.preventDefault();

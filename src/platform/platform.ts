@@ -97,6 +97,9 @@ export interface Platform {
   /** Guardar como: escribe en el destino que se elija, con el nombre de `file` como propuesta. `null`
    *  si se cancela. En la web sin File System Access, descarga una copia, como Guardar. */
   saveAs(file: SaveTarget, produce: ProduceBytes): Promise<SaveResult | null>;
+  /** Solo en la web: descarga una copia con los cambios, sin que cuente como guardado. Es lo que se
+   *  ofrece cuando escribir en el fichero falla (CA13). */
+  downloadCopy?(file: SaveTarget, produce: ProduceBytes): Promise<void>;
   /** Solo con `?harness` en la web de Chromium (D-03). */
   testing?: PlatformTesting;
   /** Abre un enlace externo ya confirmado y comprobado (`externalUrl`): en el escritorio, en el

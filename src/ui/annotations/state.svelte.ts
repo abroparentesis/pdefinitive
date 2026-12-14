@@ -295,6 +295,28 @@ export class TabAnnotations {
     return this.run(() => this.writeContents(target, from, to, joins));
   }
 
+  /**
+   * Guardar (D-02), en la cola de cambios: `write` recibe los cambios netos hechos hasta ahora y los
+   * escribe; lo que se pida mientras tanto espera detrás. Si `write` da `true`, lo guardado es la base:
+   * historial vacío, sin indicador, y la vista Anotaciones lo toma como lo leído del fichero. Si falla
+   * o da `false` (cancelado), nada cambia.
+   */
+  save(write: (changes: SaveChange[]) => Promise<boolean>): Promise<boolean> {
+    return this.run(async () => {
+      if (!(await write(this.saveChanges()))) return false;
+      // Lo que se veía es lo guardado. Si la lista se estaba leyendo, lo ya leído se queda y la lectura
+      // sigue sobre lo guardado (sin repetir lo creado en las páginas que faltan).
+      const reading = this.listing !== null;
+      this.stopList();
+      const upTo = this.listedUpTo;
+      this.base = this.baseDone ? this.entries : this.entries.filter((e) => e.page < upTo);
+      this.history.clear();
+      this.sync();
+      if (reading) this.loadList();
+      return true;
+    });
+  }
+
   /** Espera a que la cola de cambios quede vacía (el arnés de los tests lee el estado después). */
   settled(): Promise<void> {
     return this.queue.then(() => {});

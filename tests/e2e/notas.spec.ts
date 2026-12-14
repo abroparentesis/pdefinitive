@@ -1,7 +1,7 @@
 // Spec 002, tramo 2 (T-12 a T-15): notas. La nota de un resaltado y la nota suelta, su editor, editarlas
 // y borrarlas, deshacer y rehacer, y las del otro lector. Lo que se ve se mide en la pantalla; lo
-// guardado, con pdf.js sobre el `save` de H0 del documento de la vista (el guardado de F-11 llega en el
-// tramo 3), sin las ocultas (lo borrado) y con los `Popup`.
+// guardado, con pdf.js y con los `Popup`: a mitad de un test, lo que se guardaría (D-02); al final de
+// CA6 y de T-15, lo escrito con Ctrl+S (tramo 3).
 import type { Page } from '@playwright/test';
 import { ANNOTATED, KNOWN_LINE } from '../../tools/generate-fixtures.mjs';
 import {
@@ -307,8 +307,9 @@ test('CA6 and T-14: in the other reader’s file the four are in the Annotations
   await expect(entries(page)).toHaveCount(3);
   await expect.poll(async () => changed(before, await screenPixels(page, strike))).toBeGreaterThan(0.005);
 
-  // Lo guardado: la nota con su texto nuevo y su autor de siempre; el subrayado, verde; el resaltado, igual.
-  const [one, two] = await savedAnnotations(page, [1, 2]);
+  // Lo guardado con Ctrl+S: la nota con su texto nuevo y su autor de siempre; el subrayado, verde; el
+  // resaltado, igual.
+  const [one, two] = await savedAnnotations(page, [1, 2], 'ctrl+s');
   expect(one.map((a) => a.subtype)).toEqual(['Highlight', 'Underline', 'FreeText', 'Link']);
   expect(one[0].color).toEqual([255, 255, 0]);
   expect(one[1].color).toEqual([...PALETTE.Verde]);
@@ -369,8 +370,8 @@ test('T-15: tramo 2 end to end: note of a highlight, loose note by click and by 
   await page.keyboard.press('Control+Y');
   await expect(entries(page)).toHaveCount(2);
 
-  // Lo guardado: las dos notas sueltas con su texto y su Popup, sin el resaltado y sin /T.
-  const saved = await savedNotes(page);
+  // Lo guardado con Ctrl+S: las dos notas sueltas con su texto y su Popup, sin el resaltado y sin /T.
+  const saved = await savedNotes(page, 1, 'ctrl+s');
   expect(saved.map((a) => [a.subtype, a.contents]).sort()).toEqual([
     ['Popup', 'Con Intro'],
     ['Popup', 'Con clic'],

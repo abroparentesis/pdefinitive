@@ -70,16 +70,21 @@ function webFacts(file: File): FileFacts {
  * sigue en el mismo fichero, pero lo que se relee si cae el motor es la copia (CA17), que lleva lo
  * guardado.
  */
-function downloadCopy(target: SaveTarget, data: Uint8Array<ArrayBuffer>): SaveResult {
-  const copy = new File([data.slice()], target.name, { type: 'application/pdf' });
+function downloadAsSaved(target: SaveTarget, data: Uint8Array<ArrayBuffer>): SaveResult {
+  const ref: WebRef = { file: download(data, target.name), handle: null };
+  return { data, file: { ...target, ref }, downloaded: target.name };
+}
+
+/** Descarga los bytes con ese nombre y da la copia como `File`. */
+function download(data: Uint8Array<ArrayBuffer>, name: string): File {
+  const copy = new File([data.slice()], name, { type: 'application/pdf' });
   const url = URL.createObjectURL(copy);
   const link = document.createElement('a');
   link.href = url;
-  link.download = target.name;
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 60_000);
-  const ref: WebRef = { file: copy, handle: null };
-  return { data, file: { ...target, ref }, downloaded: target.name };
+  return copy;
 }
 
 /** El fichero de un handle tal como quedó tras escribir en él: su clave y su marca nuevas. */
@@ -338,7 +343,7 @@ export function createWebPlatform({
         // Sin File System Access: una copia descargada, que cuenta como guardado (F-11).
         const data = await produce();
         await checkedSave(data, verify); // D-04: nunca se descargan unos bytes que no abren
-        return downloadCopy(target, data);
+        return downloadAsSaved(target, data);
       }
       // El permiso y la marca, antes de producir los bytes: el permiso se pide con la activación del
       // Ctrl+S, y un fichero cambiado fuera no se escribe (`changed`, CA13). `writeHandle` los
@@ -361,7 +366,7 @@ export function createWebPlatform({
       const show = pickers().showSaveFilePicker;
       let handle = saveAsTarget;
       saveAsTarget = null;
-      if (!handle && !show) return downloadCopy(target, data);
+      if (!handle && !show) return downloadAsSaved(target, data);
       if (!handle) {
         try {
           handle = await show!.call(window, { suggestedName: target.name, types: PICKER_TYPES });
@@ -373,6 +378,11 @@ export function createWebPlatform({
       const file = writtenFile(await writeHandle(handle as unknown as SaveHandle, data, null), handle);
       await changeRecents((list) => registerRecent(list, file, Date.now()));
       return { data, file, downloaded: null };
+    },
+    async downloadCopy(target, produce) {
+      const data = await produce();
+      await checkedSave(data, verify); // D-04
+      download(data, target.name);
     },
     ...(harness && 'showSaveFilePicker' in window ? { testing: opfsTesting() } : {}),
     async openExternal(url) {

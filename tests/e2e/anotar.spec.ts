@@ -1,8 +1,7 @@
 // Spec 002, tramo 1 (T-06 a T-10): marcas con la pastilla y con los atajos, seleccionar una anotación,
 // la vista Anotaciones y deshacer. Lo que se ve se mide en la pantalla (lienzo, teselas y filtros, tal
-// como se componen); lo guardado, con pdf.js sobre el `save` de H0 del documento de la vista (el
-// guardado de F-11 llega en el tramo 3). En ese documento lo borrado está oculto (/F con Hidden): pdf.js
-// lo lee con su marca y aquí no cuenta.
+// como se componen); lo guardado, con pdf.js: a mitad de un test, lo que se guardaría (los cambios de la
+// sesión aplicados por el motor, D-02); al final de CA1 y CA6, lo escrito con Ctrl+S (tramo 3).
 import { writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ariaCombo, combosOf, type Action } from '../../src/ui/shortcuts';
@@ -33,10 +32,11 @@ import {
   harnessAnnotations,
   clickAt,
   openAnnotationsView,
+  activeName,
+  unsaved,
 } from './annotate';
 import {
   H2_ACTIONS,
-  H2_PENDING,
   HAS_CORPUS,
   THOUSAND_PAGES,
   dragAcross,
@@ -95,8 +95,9 @@ test('CA1: Resaltar, Subrayar and Tachar on the known line, by the pill and by H
     .poll(async () => (await colorIn(page, lineBox, PALETTE.Rojo, 30)).count)
     .toBeGreaterThan(lineBox.width * 0.5);
 
-  // Lo guardado, con pdf.js.
-  const [saved] = await savedAnnotations(page);
+  // Lo guardado con Ctrl+S, con pdf.js. Tras guardar no queda nada que deshacer (CA22).
+  expect(await history(page)).toEqual({ undo: 3, redo: 0 });
+  const [saved] = await savedAnnotations(page, [1], 'ctrl+s');
   expect(saved.map((a) => a.subtype)).toEqual(['Highlight', 'Underline', 'StrikeOut']);
   const box = await knownLineBox();
   const colors = [PALETTE.Amarillo, PALETTE.Azul, PALETTE.Rojo];
@@ -111,7 +112,7 @@ test('CA1: Resaltar, Subrayar and Tachar on the known line, by the pill and by H
     expect(a.hasAppearance).toBe(true);
     expect(a.title, 'sin /T (F-10)').toBe('');
   });
-  expect(await history(page)).toEqual({ undo: 3, redo: 0 });
+  expect(await history(page)).toEqual({ undo: 0, redo: 0 });
 });
 
 test('CA2: a selection across two pages makes one mark on each; rotated 90° the highlight falls on the text', async ({
@@ -342,7 +343,7 @@ test('CA6 and T-07: in the other reader’s file, its marks are selected and edi
     await expect(annotationBar(page).getByRole('button', { name })).toHaveAttribute('aria-pressed', 'false');
   await page.keyboard.press('Escape');
 
-  const [one, two] = await savedAnnotations(page, [1, 2]);
+  const [one, two] = await savedAnnotations(page, [1, 2], 'ctrl+s');
   expect(one.map((a) => a.subtype)).toEqual(['Highlight', 'Underline', 'FreeText', 'Link']);
   expect(one[0].color).toEqual([255, 255, 0]); // sin cambios
   expect(one[0].title).toBe(ANNOTATED.author);
@@ -558,8 +559,9 @@ test('CA22: create, change color and delete are undone and redone with the short
   expect(await history(page)).toEqual(before);
 });
 
-test('CA19: every new action of the shortcut table that this tramo brings runs with its own shortcut', async ({
+test('CA19: every new action of the shortcut table runs with its own shortcut, Save and Save as included', async ({
   page,
+  browserName,
 }) => {
   const pressed = new Set<Action>();
   /** Pulsa el atajo web de una acción, tal como está en la tabla (como h1.spec.ts). */
@@ -626,8 +628,24 @@ test('CA19: every new action of the shortcut table that this tramo brings runs w
     .poll(async () => (await kinds()).sort())
     .toEqual(['Highlight', 'StrikeOut', 'Text', 'Underline']);
 
-  // Ninguna acción nueva de este tramo se ha quedado sin su atajo; las pendientes llegan después.
-  expect([...pressed].sort()).toEqual(H2_ACTIONS.filter((a) => !H2_PENDING.includes(a)).sort());
+  // Guardar y Guardar como… (tramo 3): en Chromium, en el OPFS; en Firefox y WebKit, por descarga.
+  const name = await activeName(page);
+  if (browserName === 'chromium') {
+    await page.evaluate((n) => (window as unknown as HarnessWindow).__harness.useOpfs(n), name);
+    await press('save');
+    await expect(unsaved(page)).toHaveCount(0);
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.saveAsTarget('copia.pdf'));
+    await press('saveAs');
+    await expect(page.getByRole('tab', { selected: true })).toHaveText('copia.pdf');
+  } else {
+    const [saved] = await Promise.all([page.waitForEvent('download'), press('save')]);
+    await expect(unsaved(page)).toHaveCount(0);
+    const [copy] = await Promise.all([page.waitForEvent('download'), press('saveAs')]);
+    expect([saved.suggestedFilename(), copy.suggestedFilename()]).toEqual([name, name]);
+  }
+
+  // Ninguna acción nueva de la spec 002 se ha quedado sin su atajo.
+  expect([...pressed].sort()).toEqual([...H2_ACTIONS].sort());
 });
 
 test('T-10: tramo 1 end to end: highlight, underline and strike out by pill and keys, change a color, go to one from the Annotations view, delete it, undo and redo, and read what is saved; every request is same-origin', async ({

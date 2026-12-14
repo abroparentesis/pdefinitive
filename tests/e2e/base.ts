@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
 import type { Engine, SaveChange } from '../../src/engine/engine';
+import type { Platform } from '../../src/platform/platform';
 import type { Action } from '../../src/ui/shortcuts';
 import { linkRect } from '../../tools/generate-fixtures.mjs';
 
@@ -102,9 +103,6 @@ export const H2_ACTIONS: readonly Action[] = [
   'deleteAnnotation',
   'addNote',
 ];
-/** Las de H2 que aún no hacen nada: Guardar y Guardar como… llegan en el tramo 3, que las quita de
- *  aquí. */
-export const H2_PENDING: readonly Action[] = ['save', 'saveAs'];
 
 /** Abre un PDF por el diálogo: con Ctrl+O (por defecto), con el botón de la pantalla vacía o desde
  *  el menú. */
@@ -272,6 +270,18 @@ export interface HarnessWindow {
     /** Los cambios netos de la pestaña activa, como los aplica el motor al guardar (D-02). */
     changes: () => Promise<SaveChange[]>;
     killWorker: (docId: number, afterMs?: number) => Promise<void>;
+    platform: Platform;
+    // Guardar (spec 002, tramo 3; D-03). Los del OPFS, solo en Chromium.
+    /** La pestaña activa pasa a un fichero del OPFS con ese nombre y con sus bytes guardados. */
+    useOpfs: (name: string) => Promise<void>;
+    /** El siguiente Guardar como escribe en un fichero del OPFS con ese nombre. */
+    saveAsTarget: (name: string) => Promise<void>;
+    opfsBytes: (name: string) => Promise<number[] | null>;
+    /** Cambia un fichero del OPFS como otra app. */
+    writeOpfs: (name: string, bytes: number[]) => Promise<void>;
+    failNextWrite: (kind: 'permission' | 'quota') => void;
+    /** El siguiente guardado quita el cifrado antes de comprobar (CA14). */
+    breakEncryption: () => void;
   };
 }
 
