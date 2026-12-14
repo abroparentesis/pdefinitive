@@ -121,7 +121,7 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-fn file_info(path: &Path) -> Result<FileInfo, FileError> {
+pub(crate) fn file_info(path: &Path) -> Result<FileInfo, FileError> {
     let meta = std::fs::metadata(path).map_err(|e| FileError::from_io(path, &e))?;
     if !meta.is_file() {
         return Err(FileError::new(
@@ -255,6 +255,12 @@ impl AppState {
         let canonical = canonical(path).map_err(|e| FileError::from_io(path, &e))?;
         self.session.insert(canonical.clone());
         Ok(canonical)
+    }
+
+    /// Se escribió un PDF (Guardar o Guardar como): pasa a ser el primero de recientes, con su tamaño
+    /// y su fecha nuevos.
+    pub fn saved(&mut self, info: &FileInfo) {
+        self.register(info);
     }
 
     /// Abre un reciente sin diálogo. Si ya no existe, sale de la lista y da `not_found`.

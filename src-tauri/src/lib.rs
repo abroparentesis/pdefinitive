@@ -146,7 +146,43 @@ enum WriteErrorCode {
     NotAllowed,
     /// Lo que quedó en el temporal no tiene el SHA-256 que mandó la interfaz (D-04).
     Integrity,
+    /// No queda sitio en el disco (o se agotó la cuota).
+    DiskFull,
+    /// El fichero cambió fuera de la app desde que se abrió o se guardó: otro tamaño u otra fecha, o
+    /// ya no está (spec 002, CA12). No se escribe nada.
+    Changed,
     Other,
+}
+
+/// Tamaño y fecha de modificación (ms) de un fichero, tomados al abrirlo y tras cada guardado: Guardar
+/// los compara antes de escribir (spec 002, CA12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Mark {
+    size: u64,
+    modified: u64,
+}
+
+impl Mark {
+    fn of(info: &FileInfo) -> Self {
+        Self {
+            size: info.size,
+            modified: info.modified,
+        }
+    }
+
+    /// La cabecera `x-mark`: `<tamaño>:<fecha en ms>`.
+    fn parse(text: &str) -> Option<Self> {
+        let (size, modified) = text.split_once(':')?;
+        Some(Self {
+            size: size.parse().ok()?,
+            modified: modified.parse().ok()?,
+        })
+    }
+
+    /// ¿Sigue el fichero como se abrió o se guardó? Si ya no está, no.
+    fn matches(self, target: &Path) -> bool {
+        state::file_info(target).is_ok_and(|info| Mark::of(&info) == self)
+    }
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -174,9 +210,11 @@ impl std::fmt::Display for WriteError {
 /// Escribe los bytes del cuerpo en la ruta de la cabecera `x-path` (codificada como URI) de forma
 /// atómica: temporal junto al destino, volcado a disco, releído y comparado con el SHA-256 de la
 /// cabecera `x-sha256` (D-04), y renombrado (constitución §3). Una ruta que el usuario no eligió
-/// falla sin crear ni tocar nada (D-01).
+/// falla sin crear ni tocar nada (D-01). Con la cabecera `x-mark` (Guardar), si el fichero ya no
+/// tiene ese tamaño y esa fecha, da `changed` y no escribe (spec 002, CA12). Devuelve el fichero
+/// escrito (su marca nueva), que pasa a ser el primero de recientes (Guardar como).
 #[tauri::command]
-async fn write_atomic(request: Request<'_>, state: Shared<'_>) -> Result<(), WriteError> {
+async fn write_atomic(request: Request<'_>, state: Shared<'_>) -> Result<FileInfo, WriteError> {
     let other = |cause: &str| WriteError {
         code: WriteErrorCode::Other,
         detail: cause.into(),
@@ -196,17 +234,31 @@ async fn write_atomic(request: Request<'_>, state: Shared<'_>) -> Result<(), Wri
         .headers()
         .get("x-sha256")
         .and_then(|v| v.to_str().ok());
+    let mark = match request.headers().get("x-mark") {
+        None => None,
+        Some(value) => Some(
+            value
+                .to_str()
+                .ok()
+                .and_then(Mark::parse)
+                .ok_or_else(|| other("la cabecera x-mark no es <tamaño>:<fecha>"))?,
+        ),
+    };
     let target = lock(&state).check_write(Path::new(path.as_ref()));
-    write_checked(target, data, sha256)
+    let info = write_checked(target, data, sha256, mark)?;
+    lock(&state).saved(&info);
+    Ok(info)
 }
 
 /// Escribe solo si la ruta pasó la lista (D-01); si no, falla sin tocar el disco. Sin un SHA-256
-/// válido de los bytes (D-04), tampoco.
+/// válido de los bytes (D-04), tampoco. Es la escritura de un PDF del usuario: lleva el gancho de
+/// pausa (D-03) y devuelve el fichero tal como quedó.
 fn write_checked(
     target: Result<PathBuf, FileError>,
     data: &[u8],
     sha256: Option<&str>,
-) -> Result<(), WriteError> {
+    mark: Option<Mark>,
+) -> Result<FileInfo, WriteError> {
     let target = target.map_err(|e| WriteError {
         code: WriteErrorCode::NotAllowed,
         detail: e.detail,
@@ -218,14 +270,123 @@ fn write_checked(
             "falta la cabecera x-sha256 o no es un SHA-256",
         )
     })?;
-    write_atomically_with(&target, data, &expected, |_| Ok(()))
+    write_atomically_with(
+        &target,
+        data,
+        &expected,
+        mark,
+        &mut |file, data| file.write_all(data),
+        &mut |_| {
+            pause_if_asked("after-temp");
+            Ok(())
+        },
+    )?;
+    pause_if_asked("after-rename");
+    // Ya escrito: si no se pudiera leer su fecha, la marca no coincidirá y el siguiente Guardar
+    // avisará de que cambió, en vez de dar por fallido un guardado que sí se hizo.
+    Ok(state::file_info(&target).unwrap_or_else(|_| FileInfo {
+        path: target.to_string_lossy().into_owned(),
+        name: target
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        folder: target
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        size: data.len() as u64,
+        modified: 0,
+    }))
+}
+
+/// Gancho de pruebas de CA12 (spec 002), en D-03 como `PDEFINITIVE_DATA_DIR`: no puede llegar al
+/// binario que se publique (antes de H5). Con `PDEFINITIVE_SAVE_PAUSE=after-temp` o `after-rename`,
+/// guardar un PDF se queda parado en ese paso para que la comprobación mate la app ahí.
+fn pause_if_asked(step: &str) {
+    if std::env::var("PDEFINITIVE_SAVE_PAUSE").is_ok_and(|v| v == step) {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
+    }
 }
 
 /// Escritura atómica de lo que escribe la propia app (ajustes, recientes): el hash es el de los
 /// mismos bytes, y la relectura comprueba que llegaron enteros al disco.
 pub(crate) fn write_atomically(target: &Path, data: &[u8]) -> Result<(), WriteError> {
-    write_atomically_with(target, data, &sha256(data), |_| Ok(()))
+    write_atomically_with(
+        target,
+        data,
+        &sha256(data),
+        None,
+        &mut |file, data| file.write_all(data),
+        &mut |_| Ok(()),
+    )
 }
+
+/// ¿Es un temporal de guardar (`.<nombre>.pdefinitive-<16 cifras hex>.tmp`)? Solo esos se borran.
+fn is_save_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.').and_then(|n| n.strip_suffix(".tmp")) else {
+        return false;
+    };
+    let Some((base, random)) = rest.rsplit_once(".pdefinitive-") else {
+        return false;
+    };
+    !base.is_empty()
+        && random.len() == 16
+        && random
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Borra de la carpeta los temporales de un guardado que no terminó (la app se cerró o murió a mitad)
+/// y nada más: solo ficheros con el patrón de `is_save_temp`. Devuelve cuántos borró.
+fn remove_save_temps(folder: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| e.file_name().to_str().is_some_and(is_save_temp))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
+/// Al arrancar: los temporales que quedaron en las carpetas de los recientes.
+fn clean_recent_folders(state: &AppState) -> usize {
+    let mut folders: Vec<&Path> = state
+        .recents()
+        .iter()
+        .filter_map(|e| Path::new(&e.key).parent())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders.into_iter().map(remove_save_temps).sum()
+}
+
+/// Sufijo aleatorio del temporal, sin dependencias: `RandomState` toma claves nuevas del sistema.
+fn random_suffix() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u32(std::process::id());
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        hasher.write_u128(now.as_nanos());
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+/// ¿Falló por falta de sitio? Por su tipo o por el código del sistema: Windows 112 (ERROR_DISK_FULL)
+/// y 39 (ERROR_HANDLE_DISK_FULL); Linux y macOS 28 (ENOSPC).
+fn disk_full(e: &std::io::Error) -> bool {
+    let codes: &[i32] = if cfg!(windows) { &[39, 112] } else { &[28] };
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded
+    ) || e.raw_os_error().is_some_and(|c| codes.contains(&c))
+}
+
+/// Un guardado cada vez: la limpieza de temporales de uno no puede borrar el de otro a medias.
+static WRITING: Mutex<()> = Mutex::new(());
 
 /// SHA-256 de unos bytes (D-04).
 fn sha256(data: &[u8]) -> [u8; 32] {
@@ -247,15 +408,32 @@ fn parse_sha256(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
-/// `before_rename` recibe el temporal ya escrito y volcado a disco, antes de releerlo. Solo los
-/// tests lo usan, para simular un fallo o un temporal estropeado justo antes de sustituir el original.
+/// La escritura atómica. Con `mark`, el destino tiene que seguir con ese tamaño y esa fecha antes de
+/// escribir y antes de renombrar; si no, `changed`. Antes de escribir, borra los temporales que dejó
+/// en la carpeta un guardado a medias. `fill` escribe los bytes en el temporal y `before_rename`
+/// recibe el temporal ya escrito y volcado a disco, antes de releerlo: los tests simulan con ellos
+/// un disco que se llena o un fallo justo antes de sustituir el original, y el gancho de pausa (D-03)
+/// para ahí. Con cualquier error, el temporal se borra y el destino queda como estaba.
 fn write_atomically_with(
     target: &Path,
     data: &[u8],
     expected: &[u8; 32],
-    before_rename: impl FnOnce(&Path) -> std::io::Result<()>,
+    mark: Option<Mark>,
+    fill: &mut dyn FnMut(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    before_rename: &mut dyn FnMut(&Path) -> std::io::Result<()>,
 ) -> Result<(), WriteError> {
     use WriteErrorCode::*;
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = || {
+        WriteError::new(
+            Changed,
+            target,
+            "el fichero cambió fuera de la app desde que se abrió o se guardó",
+        )
+    };
+    if mark.is_some_and(|m| !m.matches(target)) {
+        return Err(changed());
+    }
     // En Linux y macOS, renombrar sustituye aunque el destino sea de solo lectura: se comprueba
     // antes, para que el resultado sea el mismo en todas las plataformas.
     if let Ok(meta) = std::fs::metadata(target) {
@@ -274,21 +452,27 @@ fn write_atomically_with(
     let name = target
         .file_name()
         .ok_or_else(|| WriteError::new(Other, target, "ruta sin nombre de fichero"))?;
+    remove_save_temps(folder);
     let mut temp_name = std::ffi::OsString::from(".");
     temp_name.push(name);
-    temp_name.push(format!(".{}.tmp", std::process::id()));
+    temp_name.push(format!(".pdefinitive-{}.tmp", random_suffix()));
     let temp: PathBuf = folder.join(temp_name);
 
+    let mut created = false;
     let written = (|| {
-        let mut file = std::fs::File::create(&temp)?;
-        file.write_all(data)?;
+        // create_new: nunca se escribe ni se borra un fichero que no creó este guardado.
+        let mut file = std::fs::File::create_new(&temp)?;
+        created = true;
+        fill(&mut file, data)?;
         file.sync_all()?;
         drop(file);
         before_rename(&temp)
     })();
     let result = match written {
         Err(e) => {
-            let code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            let code = if disk_full(&e) {
+                DiskFull
+            } else if e.kind() == std::io::ErrorKind::PermissionDenied {
                 PermissionDenied
             } else {
                 Other
@@ -303,11 +487,13 @@ fn write_atomically_with(
                 target,
                 "el temporal no tiene el SHA-256 de los bytes que se mandaron",
             )),
+            // Otra app pudo escribirlo mientras: se mira otra vez justo antes de sustituirlo.
+            Ok(_) if mark.is_some_and(|m| !m.matches(target)) => Err(changed()),
             Ok(_) => std::fs::rename(&temp, target)
                 .map_err(|e| WriteError::new(if in_use(&e) { Locked } else { Other }, target, e)),
         },
     };
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = std::fs::remove_file(&temp);
     }
     result
@@ -451,6 +637,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let mut state = AppState::load(data_dir(app.handle()));
+            // Temporales de un guardado que no terminó (la app se cerró o murió a mitad).
+            clean_recent_folders(&state);
             let startup =
                 file_argument(std::env::args_os().map(|a| a.to_string_lossy().into_owned()))
                     .map(|file| state.choose_to_open(Path::new(&file)));
@@ -576,12 +764,17 @@ mod tests {
         let not_chosen = folder.join("not chosen.pdf");
 
         // Una ruta que el usuario no eligió: falla sin crear ni tocar el fichero, y sin leer nada.
-        let error =
-            write_checked(state.check_write(&not_chosen), b"new", Some(&hex(b"new"))).unwrap_err();
+        let error = write_checked(
+            state.check_write(&not_chosen),
+            b"new",
+            Some(&hex(b"new")),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.code, WriteErrorCode::NotAllowed);
         assert!(!not_chosen.exists());
-        let error =
-            write_checked(state.check_write(&target), b"new", Some(&hex(b"new"))).unwrap_err();
+        let error = write_checked(state.check_write(&target), b"new", Some(&hex(b"new")), None)
+            .unwrap_err();
         assert_eq!(error.code, WriteErrorCode::NotAllowed);
         assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
         let error = read_checked(state.check_read(&target)).unwrap_err();
@@ -593,14 +786,14 @@ mod tests {
         // La misma ruta, abierta como por argumento: se lee y se escribe.
         state.choose_to_open(&target).unwrap();
         assert_eq!(read_checked(state.check_read(&target)).unwrap(), ORIGINAL);
-        write_checked(state.check_write(&target), b"new", Some(&hex(b"new"))).unwrap();
+        write_checked(state.check_write(&target), b"new", Some(&hex(b"new")), None).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
 
         // Tras reiniciar, la de recientes se sigue leyendo; la otra, no.
         let state = AppState::load(folder.join("data"));
         assert_eq!(read_checked(state.check_read(&target)).unwrap(), b"new");
         assert_eq!(
-            write_checked(state.check_write(&not_chosen), b"x", Some(&hex(b"x")))
+            write_checked(state.check_write(&not_chosen), b"x", Some(&hex(b"x")), None)
                 .unwrap_err()
                 .code,
             WriteErrorCode::NotAllowed
@@ -628,8 +821,13 @@ mod tests {
         let (folder, target) = setup("hash-header");
         let mut state = AppState::load(folder.join("data"));
         state.choose_to_open(&target).unwrap();
-        let error =
-            write_checked(state.check_write(&target), b"new", Some(&hex(b"other"))).unwrap_err();
+        let error = write_checked(
+            state.check_write(&target),
+            b"new",
+            Some(&hex(b"other")),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.code, WriteErrorCode::Integrity, "{error}");
         assert!(serde_json::to_string(&error)
             .unwrap()
@@ -644,7 +842,7 @@ mod tests {
         assert_eq!(files(), ["document á.pdf"], "sin temporal");
         // Sin cabecera, o con una que no es un SHA-256: no se escribe nada.
         for bad in [None, Some("abc"), Some(&"zz".repeat(32)[..])] {
-            let error = write_checked(state.check_write(&target), b"new", bad).unwrap_err();
+            let error = write_checked(state.check_write(&target), b"new", bad, None).unwrap_err();
             assert_eq!(error.code, WriteErrorCode::Other, "{error}");
         }
         assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
@@ -656,11 +854,15 @@ mod tests {
     fn a_temp_file_spoilt_on_disk_is_deleted_and_the_target_left_intact() {
         // D-04 (CA18): el hash era el bueno, pero lo que quedó en el temporal no.
         let (folder, target) = setup("spoilt-temp");
-        let error =
-            write_atomically_with(&target, b"new content", &sha256(b"new content"), |temp| {
-                std::fs::write(temp, b"new c0ntent")
-            })
-            .unwrap_err();
+        let error = write_atomically_with(
+            &target,
+            b"new content",
+            &sha256(b"new content"),
+            None,
+            &mut fill_all,
+            &mut |temp| std::fs::write(temp, b"new c0ntent"),
+        )
+        .unwrap_err();
         assert_eq!(error.code, WriteErrorCode::Integrity, "{error}");
         assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL, "destino intacto");
         assert_eq!(listing(&folder), ["document á.pdf"], "sin temporal");
@@ -680,12 +882,18 @@ mod tests {
     fn failure_between_temp_and_rename_leaves_original_intact() {
         let (folder, target) = setup("failure");
         let mut temp_seen = None;
-        let result =
-            write_atomically_with(&target, b"new content", &sha256(b"new content"), |temp| {
+        let result = write_atomically_with(
+            &target,
+            b"new content",
+            &sha256(b"new content"),
+            None,
+            &mut fill_all,
+            &mut |temp| {
                 // El fallo llega con el temporal ya escrito y volcado a disco.
                 temp_seen = Some(std::fs::read(temp).unwrap());
                 Err(std::io::Error::other("fallo simulado antes de renombrar"))
-            });
+            },
+        );
         assert_eq!(temp_seen.as_deref(), Some(&b"new content"[..]));
         let error = result.unwrap_err();
         assert_eq!(error.code, WriteErrorCode::Other);
@@ -724,6 +932,260 @@ mod tests {
             .contains(r#""code":"read_only""#));
 
         clear_read_only(&target);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    // --- Spec 002, T-18: guardar en la ruta abierta y sus fallos (CA12) ---
+
+    fn mark(path: &Path) -> Mark {
+        Mark::of(&state::file_info(path).unwrap())
+    }
+
+    fn fill_all(file: &mut std::fs::File, data: &[u8]) -> std::io::Result<()> {
+        file.write_all(data)
+    }
+
+    fn no_pause(_: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    fn json(error: &WriteError) -> String {
+        serde_json::to_string(error).unwrap()
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_opened_is_not_written() {
+        let (folder, target) = setup("changed");
+        let opened = mark(&target);
+        let write = |expected: Mark| {
+            write_atomically_with(
+                &target,
+                b"new content",
+                &sha256(b"new content"),
+                Some(expected),
+                &mut fill_all,
+                &mut no_pause,
+            )
+        };
+        // Otra app lo cambió: otro tamaño.
+        std::fs::write(&target, b"changed by another app").unwrap();
+        let error = write(opened).unwrap_err();
+        assert_eq!(error.code, WriteErrorCode::Changed, "{error}");
+        assert!(json(&error).contains(r#""code":"changed""#));
+        assert_eq!(std::fs::read(&target).unwrap(), b"changed by another app");
+        assert_eq!(listing(&folder), ["document á.pdf"], "sin temporal");
+        // El mismo tamaño y otra fecha.
+        std::fs::write(&target, ORIGINAL).unwrap();
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .unwrap();
+        file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+            .unwrap();
+        drop(file);
+        assert_eq!(mark(&target).size, opened.size);
+        assert_ne!(mark(&target).modified, opened.modified);
+        assert_eq!(write(opened).unwrap_err().code, WriteErrorCode::Changed);
+        assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL);
+        // Borrado o movido: tampoco se escribe, ni se crea.
+        std::fs::remove_file(&target).unwrap();
+        assert_eq!(write(opened).unwrap_err().code, WriteErrorCode::Changed);
+        assert!(listing(&folder).is_empty(), "{:?}", listing(&folder));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_change_while_writing_is_caught_before_renaming() {
+        let (folder, target) = setup("changed-midway");
+        let opened = mark(&target);
+        let error = write_atomically_with(
+            &target,
+            b"new content",
+            &sha256(b"new content"),
+            Some(opened),
+            &mut fill_all,
+            &mut |_| std::fs::write(&target, b"another app wrote meanwhile"),
+        )
+        .unwrap_err();
+        assert_eq!(error.code, WriteErrorCode::Changed, "{error}");
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"another app wrote meanwhile"
+        );
+        assert_eq!(listing(&folder), ["document á.pdf"], "sin temporal");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn with_the_same_mark_it_writes_and_gives_the_new_one() {
+        let (folder, target) = setup("same-mark");
+        let opened = mark(&target);
+        let data = b"%PDF-1.7 saved with a longer content";
+        let info = write_checked(Ok(target.clone()), data, Some(&hex(data)), Some(opened)).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), data);
+        assert_eq!(info.size, data.len() as u64);
+        assert_eq!(
+            Mark::of(&info),
+            mark(&target),
+            "la marca nueva es la del disco"
+        );
+        assert_eq!(info.name, "document á.pdf");
+        // La marca de antes ya no vale: el siguiente guardado tiene que llevar la nueva.
+        let again = write_checked(Ok(target.clone()), b"x", Some(&hex(b"x")), Some(opened));
+        assert_eq!(again.unwrap_err().code, WriteErrorCode::Changed);
+        assert_eq!(listing(&folder), ["document á.pdf"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_fills_up_midway_leaves_the_target_intact_and_no_temp_file() {
+        // Un escritor que escribe la mitad y falla como un disco lleno: por su tipo y por el código
+        // del sistema (Windows 112, ERROR_DISK_FULL; Linux y macOS 28, ENOSPC).
+        let code = if cfg!(windows) { 112 } else { 28 };
+        let failures = [
+            std::io::Error::from(std::io::ErrorKind::StorageFull),
+            std::io::Error::from_raw_os_error(code),
+        ];
+        for failure in failures {
+            let (folder, target) = setup("disk-full");
+            let mut failure = Some(failure);
+            let mut half_full = |file: &mut std::fs::File, data: &[u8]| {
+                file.write_all(&data[..data.len() / 2])?;
+                Err(failure.take().unwrap())
+            };
+            let data = vec![7u8; 64 * 1024];
+            let error = write_atomically_with(
+                &target,
+                &data,
+                &sha256(&data),
+                Some(mark(&target)),
+                &mut half_full,
+                &mut no_pause,
+            )
+            .unwrap_err();
+            assert_eq!(error.code, WriteErrorCode::DiskFull, "{error}");
+            assert!(json(&error).contains(r#""code":"disk_full""#));
+            assert_eq!(std::fs::read(&target).unwrap(), ORIGINAL, "destino intacto");
+            assert_eq!(listing(&folder), ["document á.pdf"], "sin temporal");
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    #[test]
+    fn the_temp_file_is_hidden_next_to_the_target_with_its_pattern() {
+        let (folder, target) = setup("temp-name");
+        let mut seen = None;
+        write_atomically_with(
+            &target,
+            b"new",
+            &sha256(b"new"),
+            None,
+            &mut fill_all,
+            &mut |temp| {
+                seen = Some(temp.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+        let temp = seen.unwrap();
+        assert_eq!(temp.parent(), target.parent());
+        let name = temp.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with(".document á.pdf.pdefinitive-"), "{name}");
+        assert!(is_save_temp(name), "{name}");
+        assert_eq!(listing(&folder), ["document á.pdf"]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Temporales de un guardado que no terminó y ficheros que no lo son.
+    fn leave_files(folder: &Path) {
+        for name in [
+            ".document á.pdf.pdefinitive-0123456789abcdef.tmp",
+            ".otro.pdf.pdefinitive-fedcba9876543210.tmp",
+            // No son temporales de guardar: se quedan.
+            ".document á.pdf.1234.tmp",
+            "x.pdf.pdefinitive-0123456789abcdef.tmp",
+            ".a.pdf.pdefinitive-0123456789ABCDEF.tmp",
+            ".a.pdf.pdefinitive-0123.tmp",
+            ".a.pdf.pdefinitive-0123456789abcdef.tmp.bak",
+            ".pdefinitive-0123456789abcdef.tmp",
+            "notas.tmp",
+        ] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        std::fs::create_dir(folder.join(".d.pdf.pdefinitive-0123456789abcdef.tmp")).unwrap();
+    }
+
+    const NOT_TEMPS: [&str; 9] = [
+        ".a.pdf.pdefinitive-0123.tmp",
+        ".a.pdf.pdefinitive-0123456789ABCDEF.tmp",
+        ".a.pdf.pdefinitive-0123456789abcdef.tmp.bak",
+        ".d.pdf.pdefinitive-0123456789abcdef.tmp",
+        ".document á.pdf.1234.tmp",
+        ".pdefinitive-0123456789abcdef.tmp",
+        "document á.pdf",
+        "notas.tmp",
+        "x.pdf.pdefinitive-0123456789abcdef.tmp",
+    ];
+
+    #[test]
+    fn cleaning_removes_only_the_save_temps() {
+        let (folder, _) = setup("clean");
+        leave_files(&folder);
+        assert_eq!(remove_save_temps(&folder), 2);
+        assert_eq!(listing(&folder), NOT_TEMPS);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_save_removes_the_temps_left_in_its_folder() {
+        let (folder, target) = setup("clean-on-save");
+        leave_files(&folder);
+        write_checked(
+            Ok(target.clone()),
+            b"new",
+            Some(&hex(b"new")),
+            Some(mark(&target)),
+        )
+        .unwrap();
+        assert_eq!(listing(&folder), NOT_TEMPS);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn startup_cleans_the_folders_of_the_recents_and_no_other() {
+        let (folder, target) = setup("clean-on-start");
+        let (other, _) = setup("clean-on-start-other");
+        leave_files(&folder);
+        leave_files(&other);
+        let mut state = AppState::load(folder.join("data"));
+        state.choose_to_open(&target).unwrap();
+        let state = AppState::load(folder.join("data"));
+        assert_eq!(clean_recent_folders(&state), 2);
+        let mut kept = NOT_TEMPS.to_vec();
+        kept.push("data");
+        kept.sort();
+        assert_eq!(listing(&folder), kept);
+        assert_eq!(
+            listing(&other).len(),
+            NOT_TEMPS.len() + 2,
+            "otra carpeta, intacta"
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+    }
+
+    #[test]
+    fn a_saved_file_goes_first_in_the_recents() {
+        let (folder, target) = setup("saved-recent");
+        let mut state = AppState::load(folder.join("data"));
+        let copy = folder.join("copia.pdf");
+        let chosen = state.choose_to_save(&copy).unwrap();
+        assert!(state.recents().is_empty());
+        let info = write_checked(Ok(chosen), b"%PDF copy", Some(&hex(b"%PDF copy")), None).unwrap();
+        state.saved(&info);
+        assert_eq!(state.recents()[0].key, info.path);
+        assert_eq!(state.recents()[0].size, 9);
+        assert!(std::fs::read(&target).unwrap() == ORIGINAL);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
