@@ -1,5 +1,54 @@
 # Changelog
 
+## 2026-12-14 — H2, tramo 2: notas y su editor
+
+**Hecho.**
+- Motor (T-11):
+  - Una marca puede llevar nota. El texto va en `/Contents`, con un Popup cerrado enlazado en los dos sentidos (`/Popup` y `/Parent`), a la derecha de la marca y dentro de la página. Sin `/T`.
+  - Nota suelta: un Text de 20 × 20 pt con `/Name /Comment`, amarillo y con su Popup. Lleva un bocadillo propio en `/AP`, porque PDFium genera un cuadrado con rayas.
+  - `updateAnnotation` cambia el color, el texto o los dos.
+    - Vaciar la nota de una marca le quita el Popup.
+    - Ocultar una anotación oculta también su Popup.
+    - La nota de otro lector conserva su `/AP` al editar el texto, y el color de un Text no se cambia.
+- Interfaz (T-12 a T-14):
+  - Editor de nota: tarjeta de 280 px junto a la anotación, con el punto del color, «Nota · pág. n», el texto, «Ctrl+Intro cierra · Esc descarta» y «Listo». Un clic fuera también aplica.
+  - «Nota», con N:
+    - en la pastilla de selección, crea el resaltado y abre su nota;
+    - en la de la anotación, que queda colores | Nota | Borrar, abre la nota que tiene.
+  - «Añadir nota» en el menú y Mayús+N: un clic coloca la nota suelta, Intro la pone en el centro de la zona visible y Esc cancela.
+  - Historial:
+    - lo escrito al crear la nota entra en el paso que crea la anotación;
+    - editar el texto es un paso aparte, que se deshace y se rehace;
+    - el cambio neto pasa a ser `edit`, con color y texto.
+  - El editor se abre mientras se crea la anotación: el recorrido T-15 encontró que se perdían las primeras letras.
+- CI:
+  - macOS sale de los pushes y de los PR. Corre con `workflow_dispatch`, con las etiquetas `v*` y los lunes a las 06:00 UTC, en `macos-14`: en la cuenta nueva no recibía máquina y dejaba la CI en rojo.
+  - Pasada de tiempos. Los tests que miden un tiempo de reloj (etiqueta `@tiempo`: CA4 de teselas, CA7, CA8 y CA1) corren aparte con un solo worker, en local (`tools/suite.mjs`, paso `playwright-tiempos`) y en la CI.
+    - El motivo: en la primera suite del tramo, CA4 a 400 % con dpr 1,5 tardó 312 ms con cuatro workers y el recorrido del corpus a la vez. Solo tarda 85–102 ms.
+    - No cambia ningún plazo ni umbral. AGENTS.md lo dice en «Suite completa».
+- Ni la spec ni `tasks.md` cambian. Sin dependencias nuevas.
+
+**Probado.**
+- `pnpm test:rapido`: 255 tests.
+- `tests/e2e/notas.spec.ts`, en Chromium y Firefox: CA4, CA5, CA6 (en la vista) y el recorrido del tramo (T-15), con la comprobación de red. `anotar.spec.ts` amplía CA19 con N y Mayús+N.
+- Tras separar la pasada de tiempos, tiles, anotar y notas, 5 vueltas en los dos navegadores: 145 OK en paralelo y 30 OK con un worker, sin fallos.
+- `pnpm test`: todo OK, en unos 383 s, enchufado.
+  - Rápida unos 40 s, build web 2 s, Playwright 190 s (129 OK y 7 saltados), tiempos 47 s (14 OK y 4 saltados), licencias 8 s, build de Tauri 56 s y escritorio 40 s (16/16).
+  - Antes, Claude Code paró una pasada por falta de memoria, y otra falló en CA4 (arriba).
+- `pnpm test:memoria`, con la integrada: OK, enchufado.
+
+  | Medida | Configuración | Picos 1/2/3 | Reposo 1 / final |
+  |---|---|---|---|
+  | `test:memoria` | pc, dpr 1,25 | 321 / 298 / 304 | 226 / 223 (−1 %) |
+  | `test:memoria` | alta-densidad | 503 / 513 / 499 | 301 / 299 (−1 %) |
+
+- Revisión visual del mantenedor: el editor de nota y la nota suelta, OK.
+
+**Abierto.**
+- Ctrl+S y Ctrl+Mayús+S, en el tramo 3. Lo guardado en los tests sigue siendo el `save` de H0.
+- Hasta T-23, si cae el Worker, el historial de la pestaña empieza de cero.
+- Ver el job de macOS en `macos-14`, lanzando el workflow a mano.
+
 ## 2026-12-11 — H2, tramo 1: marcar, vista Anotaciones y deshacer
 
 **Hecho.**
