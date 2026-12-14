@@ -4,6 +4,8 @@ import { defineConfig, devices } from '@playwright/test';
 // Workers según la memoria del PC (CA20): uno por cada GB libre al arrancar, sin pasar de los núcleos
 // físicos (la mitad de los lógicos). Medido en el PC del mantenedor (16 GB, 8 lógicos): los
 // navegadores ocupan 1,3 GB con 2 workers y 2,2 GB con 4; la pasada, 121 s y 103 s.
+// Los tests que miden un tiempo (etiqueta @tiempo, tests/e2e/base.ts) van en otra pasada, con un solo
+// worker: la suite y la CI la lanzan aparte (tools/suite.mjs, .github/workflows/ci.yml).
 const workers = Math.max(
   1,
   Math.min(Math.floor(freemem() / 1024 ** 3), Math.floor(availableParallelism() / 2)),

@@ -9,6 +9,7 @@ import {
   pdfPage,
   recordFigure,
   test,
+  TIMING,
   waitEngine,
   waitPainted,
 } from './base';
@@ -16,7 +17,7 @@ import {
 const SMOKE_THRESHOLD_MS = 2000; // constitución §5: humo holgado; la medida fina, antes de una release
 const MAX_PAGES_IN_DOM = 10;
 
-test('CA1: opens the multi-page fixture and paints the first page', async ({ page }, info) => {
+test('CA1: opens the multi-page fixture and paints the first page', TIMING, async ({ page }, info) => {
   await page.goto('/');
   await expect(page.getByText('Suelta aquí un PDF')).toBeVisible();
   const engineReady = await waitEngine(page);
@@ -33,7 +34,7 @@ test('CA1: opens the multi-page fixture and paints the first page', async ({ pag
 test.describe('1,000-page PDF from the corpus', () => {
   test.skip(!HAS_CORPUS, 'sin corpus/: se salta');
 
-  test('CA1: first page in under 2 s', async ({ page }, info) => {
+  test('CA1: first page in under 2 s', TIMING, async ({ page }, info) => {
     await page.goto('/');
     await waitEngine(page);
     await openPdf(page, THOUSAND_PAGES);
@@ -43,14 +44,18 @@ test.describe('1,000-page PDF from the corpus', () => {
     expect(ms).toBeLessThan(SMOKE_THRESHOLD_MS);
   });
 
-  test('CA1: opening it right after startup (engine still loading) also passes', async ({ page }, info) => {
-    await page.goto('/');
-    await openPdf(page, THOUSAND_PAGES);
-    await waitPainted(page, 1);
-    const ms = await firstPageMs(page);
-    recordFigure(info.project.name, 'thousand_pages_first_page_cold_ms', Math.round(ms));
-    expect(ms).toBeLessThan(SMOKE_THRESHOLD_MS);
-  });
+  test(
+    'CA1: opening it right after startup (engine still loading) also passes',
+    TIMING,
+    async ({ page }, info) => {
+      await page.goto('/');
+      await openPdf(page, THOUSAND_PAGES);
+      await waitPainted(page, 1);
+      const ms = await firstPageMs(page);
+      recordFigure(info.project.name, 'thousand_pages_first_page_cold_ms', Math.round(ms));
+      expect(ms).toBeLessThan(SMOKE_THRESHOLD_MS);
+    },
+  );
 
   test('CA2: scrolling through it never mounts more than 10 pages', async ({ page, browserName }, info) => {
     // El recorrido entero, de la primera a la 1.005, en Chromium. En Firefox y WebKit, las primeras

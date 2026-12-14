@@ -13,6 +13,7 @@ import {
   searchBox,
   searchCount,
   test,
+  TIMING,
   viewer,
   type HarnessWindow,
 } from './base';
@@ -100,53 +101,54 @@ test('CA8: a PDF without text gives «Sin coincidencias»; each tab keeps its se
   await expect(searchBox(page)).toHaveValue('a');
 });
 
-test('CA8 (smoke): in the 1,000-page PDF the first result shows in under 2 s and no frame gap passes 200 ms', async ({
-  page,
-  browserName,
-}) => {
-  test.skip(!HAS_CORPUS, 'sin corpus');
-  test.setTimeout(90_000);
-  await page.goto('/?harness');
-  await openPainted(page, THOUSAND_PAGES);
-  await page.keyboard.press('Control+F');
-  await page.keyboard.type('dulcinea'); // primera aparición en la página 65: tres tramos
-  // Huecos entre fotogramas desde el último carácter tecleado hasta que termina la búsqueda.
-  await page.evaluate(() => {
-    const w = window as unknown as { __gaps: number[]; __gapsStop: boolean };
-    w.__gaps = [];
-    w.__gapsStop = false;
-    let last = performance.now();
-    const frame = (now: number) => {
-      w.__gaps.push(now - last);
-      last = now;
-      if (!w.__gapsStop) requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  });
-  const t0 = Date.now();
-  await expect(searchCount(page)).toHaveText(/^1 de \d+$/, { timeout: 10_000 });
-  const firstMs = Date.now() - t0;
-  await page.waitForFunction(
-    () => (window as unknown as HarnessWindow).__harness.search()?.done === true,
-    null,
-    { timeout: 60_000 },
-  );
-  const totalMs = Date.now() - t0;
-  const { gaps, count } = await page.evaluate(() => {
-    const w = window as unknown as { __gaps: number[]; __gapsStop: boolean } & HarnessWindow;
-    w.__gapsStop = true;
-    return { gaps: w.__gaps, count: w.__harness.search()!.count };
-  });
-  const maxGap = Math.max(...gaps.slice(1));
-  recordFigure(browserName, 'ca8-busqueda-mil-paginas', {
-    firstMs,
-    totalMs,
-    maxGapMs: Math.round(maxGap),
-    count,
-  });
-  expect(count).toBeGreaterThanOrEqual(18);
-  expect(firstMs).toBeLessThan(2000);
-  expect(maxGap).toBeLessThanOrEqual(200);
-  // La actual está en la página 65, a la vista.
-  await expect(pdfPage(page, 65).locator('[data-match="current"]')).toBeInViewport();
-});
+test(
+  'CA8 (smoke): in the 1,000-page PDF the first result shows in under 2 s and no frame gap passes 200 ms',
+  TIMING,
+  async ({ page, browserName }) => {
+    test.skip(!HAS_CORPUS, 'sin corpus');
+    test.setTimeout(90_000);
+    await page.goto('/?harness');
+    await openPainted(page, THOUSAND_PAGES);
+    await page.keyboard.press('Control+F');
+    await page.keyboard.type('dulcinea'); // primera aparición en la página 65: tres tramos
+    // Huecos entre fotogramas desde el último carácter tecleado hasta que termina la búsqueda.
+    await page.evaluate(() => {
+      const w = window as unknown as { __gaps: number[]; __gapsStop: boolean };
+      w.__gaps = [];
+      w.__gapsStop = false;
+      let last = performance.now();
+      const frame = (now: number) => {
+        w.__gaps.push(now - last);
+        last = now;
+        if (!w.__gapsStop) requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    });
+    const t0 = Date.now();
+    await expect(searchCount(page)).toHaveText(/^1 de \d+$/, { timeout: 10_000 });
+    const firstMs = Date.now() - t0;
+    await page.waitForFunction(
+      () => (window as unknown as HarnessWindow).__harness.search()?.done === true,
+      null,
+      { timeout: 60_000 },
+    );
+    const totalMs = Date.now() - t0;
+    const { gaps, count } = await page.evaluate(() => {
+      const w = window as unknown as { __gaps: number[]; __gapsStop: boolean } & HarnessWindow;
+      w.__gapsStop = true;
+      return { gaps: w.__gaps, count: w.__harness.search()!.count };
+    });
+    const maxGap = Math.max(...gaps.slice(1));
+    recordFigure(browserName, 'ca8-busqueda-mil-paginas', {
+      firstMs,
+      totalMs,
+      maxGapMs: Math.round(maxGap),
+      count,
+    });
+    expect(count).toBeGreaterThanOrEqual(18);
+    expect(firstMs).toBeLessThan(2000);
+    expect(maxGap).toBeLessThanOrEqual(200);
+    // La actual está en la página 65, a la vista.
+    await expect(pdfPage(page, 65).locator('[data-match="current"]')).toBeInViewport();
+  },
+);

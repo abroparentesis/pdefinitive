@@ -49,6 +49,7 @@ import {
   setZoom,
   test,
   textRun,
+  TIMING,
   viewer,
   waitPainted,
   type HarnessWindow,
@@ -407,73 +408,73 @@ test('CA7 and CA6: the Annotations view lists in page order with type, page and 
   await expect(pdfPage(page, 2).locator('[data-selected-annotation]')).toHaveCount(1);
 });
 
-test('CA7: with the 1,000-page PDF and one annotation per page the list fills with no frame gap over 200 ms and never more than 30 entries in the DOM', async ({
-  page,
-  tmp,
-  browserName,
-}) => {
-  test.skip(!HAS_CORPUS, 'sin corpus');
-  test.setTimeout(150_000);
-  const copy = join(tmp, 'mil-paginas-anotado.pdf');
-  writeFileSync(copy, await annotatedCopy(readFileSync(THOUSAND_PAGES)));
-  await page.goto('/?harness');
-  await openPainted(page, copy);
-  await page.evaluate(() => {
-    const w = window as unknown as { __gaps: number[]; __gapsStop: boolean; __maxEntries: number };
-    w.__gaps = [];
-    w.__gapsStop = false;
-    w.__maxEntries = 0;
-    let last = performance.now();
-    const frame = (now: number) => {
-      w.__gaps.push(now - last);
-      last = now;
-      w.__maxEntries = Math.max(
-        w.__maxEntries,
-        document.querySelectorAll('[data-annotation-list] [data-entry]').length,
-      );
-      if (!w.__gapsStop) requestAnimationFrame(frame);
-    };
-    requestAnimationFrame(frame);
-  });
-  const t0 = Date.now();
-  await openAnnotationsView(page);
-  // Mientras se lee, se baja por la lista: las entradas se montan y se desmontan.
-  const list = page.locator('[data-annotation-list]');
-  for (let k = 0; k < 10; k++) {
-    await list.evaluate((el) => (el.scrollTop += el.clientHeight * 3));
-    await page.waitForTimeout(100);
-  }
-  await page.waitForFunction(
-    () => (window as unknown as HarnessWindow).__harness.annotations()?.listDone === true,
-    null,
-    {
-      timeout: 120_000,
-    },
-  );
-  const totalMs = Date.now() - t0;
-  await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
-  await page.waitForTimeout(200);
-  const { gaps, maxEntries, count } = await page.evaluate(() => {
-    const w = window as unknown as {
-      __gaps: number[];
-      __gapsStop: boolean;
-      __maxEntries: number;
-    } & HarnessWindow;
-    w.__gapsStop = true;
-    return { gaps: w.__gaps, maxEntries: w.__maxEntries, count: w.__harness.annotations()!.entries.length };
-  });
-  const maxGap = Math.max(...gaps.slice(1));
-  recordFigure(browserName, 'ca7-anotaciones-mil-paginas', {
-    totalMs,
-    maxGapMs: Math.round(maxGap),
-    maxEntries,
-    count,
-  });
-  expect(count).toBeGreaterThanOrEqual(1000);
-  await expect(entries(page).last()).toContainText(`pág. ${count}`);
-  expect(maxEntries).toBeLessThanOrEqual(30);
-  expect(maxGap).toBeLessThanOrEqual(200);
-});
+test(
+  'CA7: with the 1,000-page PDF and one annotation per page the list fills with no frame gap over 200 ms and never more than 30 entries in the DOM',
+  TIMING,
+  async ({ page, tmp, browserName }) => {
+    test.skip(!HAS_CORPUS, 'sin corpus');
+    test.setTimeout(150_000);
+    const copy = join(tmp, 'mil-paginas-anotado.pdf');
+    writeFileSync(copy, await annotatedCopy(readFileSync(THOUSAND_PAGES)));
+    await page.goto('/?harness');
+    await openPainted(page, copy);
+    await page.evaluate(() => {
+      const w = window as unknown as { __gaps: number[]; __gapsStop: boolean; __maxEntries: number };
+      w.__gaps = [];
+      w.__gapsStop = false;
+      w.__maxEntries = 0;
+      let last = performance.now();
+      const frame = (now: number) => {
+        w.__gaps.push(now - last);
+        last = now;
+        w.__maxEntries = Math.max(
+          w.__maxEntries,
+          document.querySelectorAll('[data-annotation-list] [data-entry]').length,
+        );
+        if (!w.__gapsStop) requestAnimationFrame(frame);
+      };
+      requestAnimationFrame(frame);
+    });
+    const t0 = Date.now();
+    await openAnnotationsView(page);
+    // Mientras se lee, se baja por la lista: las entradas se montan y se desmontan.
+    const list = page.locator('[data-annotation-list]');
+    for (let k = 0; k < 10; k++) {
+      await list.evaluate((el) => (el.scrollTop += el.clientHeight * 3));
+      await page.waitForTimeout(100);
+    }
+    await page.waitForFunction(
+      () => (window as unknown as HarnessWindow).__harness.annotations()?.listDone === true,
+      null,
+      {
+        timeout: 120_000,
+      },
+    );
+    const totalMs = Date.now() - t0;
+    await list.evaluate((el) => (el.scrollTop = el.scrollHeight));
+    await page.waitForTimeout(200);
+    const { gaps, maxEntries, count } = await page.evaluate(() => {
+      const w = window as unknown as {
+        __gaps: number[];
+        __gapsStop: boolean;
+        __maxEntries: number;
+      } & HarnessWindow;
+      w.__gapsStop = true;
+      return { gaps: w.__gaps, maxEntries: w.__maxEntries, count: w.__harness.annotations()!.entries.length };
+    });
+    const maxGap = Math.max(...gaps.slice(1));
+    recordFigure(browserName, 'ca7-anotaciones-mil-paginas', {
+      totalMs,
+      maxGapMs: Math.round(maxGap),
+      maxEntries,
+      count,
+    });
+    expect(count).toBeGreaterThanOrEqual(1000);
+    await expect(entries(page).last()).toContainText(`pág. ${count}`);
+    expect(maxEntries).toBeLessThanOrEqual(30);
+    expect(maxGap).toBeLessThanOrEqual(200);
+  },
+);
 
 test('CA22: create, change color and delete are undone and redone with the shortcuts and from the menu, on the page and in the Annotations view; in the search field Ctrl+Z is the field’s', async ({
   page,

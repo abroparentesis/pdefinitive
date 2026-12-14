@@ -62,6 +62,15 @@ export const test = base.extend<{ requests: string[]; tmp: string }>({
 });
 export { expect };
 
+/**
+ * Etiqueta de los tests que miden un tiempo de reloj: un plazo o el hueco más largo entre fotogramas.
+ * La suite (tools/suite.mjs) y la CI los corren en una pasada aparte, con un solo worker. Con otros
+ * navegadores renderizando a la vez, compiten por la CPU y lo medido es la carga de la máquina, no la
+ * app: CA4 a 400 % con devicePixelRatio 1,5 tardaba 85–102 ms solo y 312 ms en la suite, junto al
+ * recorrido del corpus (2026-12-14).
+ */
+export const TIMING = { tag: '@tiempo' };
+
 /** Acciones de la tabla de atajos que llegan con la spec 002 (H2): las recorre anotar.spec.ts (CA19);
  *  el recorrido de H1 (h1.spec.ts, CA14 de la 001), las demás. */
 export const H2_ACTIONS: readonly Action[] = [

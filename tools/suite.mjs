@@ -58,10 +58,30 @@ const STEPS = [
   // globalTimeout de Playwright: 420 s (playwright.config.ts), por debajo de este plazo. La suite
   // corre en local: Chromium y Firefox. WebKit va solo en la CI, que lanza Playwright con CI=true
   // (playwright.config.ts, `projects`). El vigilante de cierre sigue para los dos.
+  // Primero todo menos las medidas de tiempo, con los workers en paralelo; después las medidas
+  // (etiqueta @tiempo, tests/e2e/base.ts), con un solo worker y nada más corriendo, en su propia
+  // carpeta de resultados: la segunda pasada vaciaría la de la primera.
   {
     name: 'playwright',
     seconds: 480,
-    command: ['pnpm', 'exec', 'playwright', 'test'],
+    command: ['pnpm', 'exec', 'playwright', 'test', '--grep-invert', '@tiempo'],
+    leftovers: PLAYWRIGHT_PROCESSES,
+    watch: playwrightWatch,
+  },
+  {
+    name: 'playwright-tiempos',
+    seconds: 240,
+    command: [
+      'pnpm',
+      'exec',
+      'playwright',
+      'test',
+      '--grep',
+      '@tiempo',
+      '--workers=1',
+      '--output',
+      '.arnes/playwright-tiempos',
+    ],
     leftovers: PLAYWRIGHT_PROCESSES,
     watch: playwrightWatch,
   },
