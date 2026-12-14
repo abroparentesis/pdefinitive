@@ -23,7 +23,14 @@
     type Zoom,
   } from '../platform/appdata';
   import { externalUrl } from '../platform/external';
-  import { ReadError, type OpenedFile, type Platform, type RecentFile } from '../platform/platform';
+  import {
+    ReadError,
+    type OpenedFile,
+    type Platform,
+    type PlatformTesting,
+    type RecentFile,
+    type SaveTarget,
+  } from '../platform/platform';
   import { NOTE_RGB, TabAnnotations, type MarkRange } from './annotations/state.svelte';
   import EmptyScreen from './EmptyScreen.svelte';
   import GoToDialog from './GoToDialog.svelte';
@@ -79,8 +86,9 @@
     search: TabSearch;
     /** Sus anotaciones: cambios, deshacer, la seleccionada y la vista Anotaciones (spec 002, P1). */
     annotations: TabAnnotations;
-    /** Para reabrirlo si cae el motor (F-06): releerlo con su adaptador y, si la tenía, su contraseña. */
-    file: OpenedFile;
+    /** Para reabrirlo si cae el motor (F-06) y para guardar en él (spec 002, F-11): su adaptador lo
+     *  relee y escribe en él; su tamaño y su fecha son la marca del último guardado o apertura. */
+    file: SaveTarget;
     password?: string;
     /** `reopening`: el motor cayó y se está reabriendo; `failed`: estaba en curso al caer (no se reabre). */
     status: 'open' | 'reopening' | 'failed';
@@ -223,6 +231,12 @@
     } catch {
       // Sin recientes no hay nada que olvidar.
     }
+  }
+
+  /** El gancho de guardar de la plataforma (solo en Chromium, con `?harness`). */
+  function testing(): PlatformTesting {
+    if (!platform.testing) throw new Error('Sin OPFS: el gancho de guardar es de Chromium.');
+    return platform.testing;
   }
 
   // --- Abrir (F-01) ---
@@ -911,6 +925,21 @@
           // CA21: una petición lenta sobre ese documento y la caída del Worker por el camino de una real.
           killWorker: (docId: DocumentId, afterMs = 300) =>
             engine.crashForTest(docId, afterMs).catch(() => {}),
+          // Spec 002, tramo 3 (D-03): guardar en Chromium por el OPFS, fallos simulados y el cifrado.
+          useOpfs: async (name: string) => {
+            const tab = active;
+            if (!tab || !platform.testing) throw new Error('useOpfs: sin pestaña o sin OPFS');
+            const opfs = await platform.testing.opfsFile(name, await engine.saveChanges(tab.docId, []));
+            // Misma clave: la pestaña y su reciente siguen siendo ese documento.
+            replaceTab(tab.uid, { file: { ...opfs, key: tab.key } });
+          },
+          saveAsTarget: (name: string) => testing().saveAsTarget(name),
+          opfsBytes: async (name: string) => {
+            const bytes = await testing().opfsBytes(name);
+            return bytes && Array.from(bytes);
+          },
+          writeOpfs: (name: string, bytes: number[]) => testing().writeOpfs(name, new Uint8Array(bytes)),
+          failNextWrite: (kind: 'permission' | 'quota') => testing().failNextWrite(kind),
           savedPosition: async () => {
             const key = active?.key;
             if (!key) return null;

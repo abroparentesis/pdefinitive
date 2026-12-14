@@ -1,8 +1,11 @@
 /**
  * Plataforma web: el PDF se lee en el navegador y nunca sale de él (constitución §1).
- * Abrir usa <input type="file"> o soltar sobre la ventana (`DataTransfer`); «guardar como» descarga
- * una copia. Ajustes y recientes van en IndexedDB (ADR-004). La File System Access API para guardar
- * en el sitio llega con F-11 (ADR-003).
+ * - Abrir: con File System Access (Chromium), su selector, que da el handle del fichero para guardar en
+ *   él; si no, <input type="file">. Soltar sobre la ventana (`DataTransfer`) da también el handle
+ *   donde se puede. El handle va en la pestaña, solo en memoria (P3).
+ * - Guardar (spec 002, F-11; ADR-003): con handle, en el sitio (`fsa.ts`); sin él (Firefox, Safari),
+ *   se descarga una copia con el nombre del documento. Guardar como: `showSaveFilePicker` o descarga.
+ * Ajustes y recientes van en IndexedDB (ADR-004).
  */
 import {
   DATA_VERSION,
@@ -10,7 +13,9 @@ import {
   parseRecents,
   parseSettings,
   registerRecent,
+  replaceRecent,
   updateRecent,
+  type FileFacts,
   type RecentFile,
   type Settings,
 } from './appdata';
@@ -20,9 +25,102 @@ import {
   notYetImplemented,
   type OpenedFile,
   type Platform,
+  type PlatformTesting,
+  type SaveResult,
+  type SaveTarget,
   type VerifyPdf,
 } from './platform';
 import { externalUrl } from './external';
+import { checkMark, ensureWritable, fsaTesting, writeHandle, type SaveHandle } from './fsa';
+
+/** Lo que la pestaña guarda de un fichero de la web: el `File` leído y, con File System Access, su
+ *  handle, para releerlo y guardar en él. Solo en memoria (P3). */
+interface WebRef {
+  file: File;
+  handle: FileSystemFileHandle | null;
+}
+
+const PICKER_TYPES = [{ description: 'PDF', accept: { 'application/pdf': ['.pdf'] } }];
+
+/** Selectores de File System Access, que no todos los navegadores tienen. */
+interface Pickers {
+  showOpenFilePicker?(options: object): Promise<FileSystemFileHandle[]>;
+  showSaveFilePicker?(options: object): Promise<FileSystemFileHandle>;
+}
+const pickers = () => window as unknown as Pickers;
+
+/** Handle del OPFS en el que escribe el siguiente Guardar como (gancho de pruebas, D-03). */
+let saveAsTarget: FileSystemFileHandle | null = null;
+
+const isAbort = (error: unknown) => (error as { name?: unknown } | null)?.name === 'AbortError';
+
+/** Clave y datos de un fichero de la web: su nombre, su tamaño y su fecha. */
+function webFacts(file: File): FileFacts {
+  return {
+    key: `${file.name}|${file.size}|${file.lastModified}`,
+    name: file.name,
+    folder: null,
+    size: file.size,
+    modified: file.lastModified,
+  };
+}
+
+/**
+ * Descarga una copia con el nombre del documento: el original no cambia (spec 002, F-11). La pestaña
+ * sigue en el mismo fichero, pero lo que se relee si cae el motor es la copia (CA17), que lleva lo
+ * guardado.
+ */
+function downloadCopy(target: SaveTarget, data: Uint8Array<ArrayBuffer>): SaveResult {
+  const copy = new File([data.slice()], target.name, { type: 'application/pdf' });
+  const url = URL.createObjectURL(copy);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = target.name;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  const ref: WebRef = { file: copy, handle: null };
+  return { data, file: { ...target, ref }, downloaded: target.name };
+}
+
+/** El fichero de un handle tal como quedó tras escribir en él: su clave y su marca nuevas. */
+function writtenFile(file: File, handle: FileSystemFileHandle): SaveTarget {
+  const ref: WebRef = { file, handle };
+  return { ...webFacts(file), ref };
+}
+
+/** Gancho de pruebas (D-03): ficheros del OPFS en lugar de los selectores, y fallos simulados. */
+function opfsTesting(): PlatformTesting {
+  const root = () => navigator.storage.getDirectory();
+  const write = async (handle: FileSystemFileHandle, data: Uint8Array) => {
+    const writable = await handle.createWritable();
+    await writable.write(data.slice());
+    await writable.close();
+  };
+  return {
+    async opfsFile(name, data) {
+      const handle = await (await root()).getFileHandle(name, { create: true });
+      await write(handle, data);
+      return writtenFile(await handle.getFile(), handle);
+    },
+    async saveAsTarget(name) {
+      saveAsTarget = await (await root()).getFileHandle(name, { create: true });
+    },
+    async opfsBytes(name) {
+      try {
+        const handle = await (await root()).getFileHandle(name);
+        return new Uint8Array(await (await handle.getFile()).arrayBuffer());
+      } catch {
+        return null;
+      }
+    },
+    async writeOpfs(name, data) {
+      await write(await (await root()).getFileHandle(name, { create: true }), data);
+    },
+    failNextWrite(kind) {
+      fsaTesting.failNextWrite = kind;
+    },
+  };
+}
 
 /** Un <input type="file"> nuevo en cada elección, en el documento mientras dura. Firefox no abre otro
  *  diálogo desde un elemento cuyo diálogo anterior no avisó de que se cerró, y a veces no avisa
@@ -120,24 +218,39 @@ function changeRecents(change: (list: RecentFile[]) => RecentFile[]): Promise<vo
   return pendingWrite;
 }
 
-async function load(file: File): Promise<OpenedFile> {
-  const facts = {
-    key: `${file.name}|${file.size}|${file.lastModified}`,
-    name: file.name,
-    folder: null,
-    size: file.size,
-    modified: file.lastModified,
-  };
+async function load(file: File, handle: FileSystemFileHandle | null = null): Promise<OpenedFile> {
+  const facts = webFacts(file);
   const data = new Uint8Array(await file.arrayBuffer());
   await changeRecents((list) => registerRecent(list, facts, Date.now()));
-  return { ...facts, data, ref: file };
+  const ref: WebRef = { file, handle };
+  return { ...facts, data, ref };
 }
 
-export function createWebPlatform({ verify }: { verify: VerifyPdf }): Platform {
+/** Abrir con el selector de File System Access, que da el handle; `null` si se cancela. */
+async function pickWithHandle(show: NonNullable<Pickers['showOpenFilePicker']>): Promise<OpenedFile | null> {
+  try {
+    const [handle] = await show.call(window, { types: PICKER_TYPES, multiple: false });
+    return handle ? load(await handle.getFile(), handle) : null;
+  } catch (error) {
+    if (isAbort(error)) return null;
+    throw error;
+  }
+}
+
+/** `harness` (`?harness`, D-03): con File System Access (Chromium), el gancho de guardar por el OPFS. */
+export function createWebPlatform({
+  verify,
+  harness = false,
+}: {
+  verify: VerifyPdf;
+  harness?: boolean;
+}): Platform {
   const platform: Platform = {
     kind: 'web',
     ...notYetImplemented,
     async open() {
+      const show = pickers().showOpenFilePicker;
+      if (show) return pickWithHandle(show);
       const file = await pickFile();
       return file ? load(file) : null;
     },
@@ -168,9 +281,18 @@ export function createWebPlatform({ verify }: { verify: VerifyPdf }): Platform {
         e.preventDefault();
         depth = 0;
         events.hover(false);
-        for (const file of Array.from(e.dataTransfer?.files ?? [])) {
+        // Los handles se piden durante el evento: después, el DataTransfer ya no los da.
+        const items = Array.from(e.dataTransfer?.items ?? []).filter((i) => i.kind === 'file');
+        const handles = items.map((item) => {
+          const get = (item as { getAsFileSystemHandle?: () => Promise<FileSystemHandle | null> })
+            .getAsFileSystemHandle;
+          return get ? get.call(item).catch(() => null) : Promise.resolve(null);
+        });
+        const files = Array.from(e.dataTransfer?.files ?? []);
+        for (const [k, file] of files.entries()) {
           try {
-            events.file(await load(file));
+            const handle = await handles[k];
+            events.file(await load(file, handle?.kind === 'file' ? (handle as FileSystemFileHandle) : null));
           } catch (error) {
             events.error(ReadError.from(error), file.name);
           }
@@ -188,7 +310,9 @@ export function createWebPlatform({ verify }: { verify: VerifyPdf }): Platform {
       };
     },
     async reopen(file) {
-      return { ...file, data: new Uint8Array(await (file.ref as File).arrayBuffer()) };
+      const { file: read, handle } = file.ref as WebRef;
+      const current = handle ? await handle.getFile() : read;
+      return { ...file, data: new Uint8Array(await current.arrayBuffer()) };
     },
     openRecent() {
       return platform.open();
@@ -208,16 +332,49 @@ export function createWebPlatform({ verify }: { verify: VerifyPdf }): Platform {
     onClose() {
       // En la web, la interfaz guarda con `visibilitychange` y `pagehide`.
     },
-    async saveAs(data, suggestedName) {
-      await checkedSave(data, verify); // D-04: nunca se descargan unos bytes que no abren
-      const url = URL.createObjectURL(new Blob([data.slice()], { type: 'application/pdf' }));
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = suggestedName;
-      link.click();
-      setTimeout(() => URL.revokeObjectURL(url), 60_000);
-      return true;
+    async save(target, produce): Promise<SaveResult> {
+      const { handle } = target.ref as WebRef;
+      if (!handle) {
+        // Sin File System Access: una copia descargada, que cuenta como guardado (F-11).
+        const data = await produce();
+        await checkedSave(data, verify); // D-04: nunca se descargan unos bytes que no abren
+        return downloadCopy(target, data);
+      }
+      // El permiso y la marca, antes de producir los bytes: el permiso se pide con la activación del
+      // Ctrl+S, y un fichero cambiado fuera no se escribe (`changed`, CA13). `writeHandle` los
+      // comprueba otra vez justo antes de escribir.
+      const fsa = handle as unknown as SaveHandle;
+      const mark = { size: target.size, modified: target.modified };
+      await ensureWritable(fsa);
+      await checkMark(fsa, mark);
+      const data = await produce();
+      await checkedSave(data, verify);
+      const file = writtenFile(await writeHandle(fsa, data, mark), handle);
+      await changeRecents((list) => replaceRecent(list, target.key, file, Date.now()));
+      return { data, file, downloaded: null };
     },
+    async saveAs(target, produce): Promise<SaveResult | null> {
+      // Los bytes, antes del selector: si no se pueden producir (CA14) o no abren (D-04), no se crea
+      // ningún fichero. `showSaveFilePicker` crea el destino al elegirlo.
+      const data = await produce();
+      await checkedSave(data, verify);
+      const show = pickers().showSaveFilePicker;
+      let handle = saveAsTarget;
+      saveAsTarget = null;
+      if (!handle && !show) return downloadCopy(target, data);
+      if (!handle) {
+        try {
+          handle = await show!.call(window, { suggestedName: target.name, types: PICKER_TYPES });
+        } catch (error) {
+          if (isAbort(error)) return null;
+          throw error;
+        }
+      }
+      const file = writtenFile(await writeHandle(handle as unknown as SaveHandle, data, null), handle);
+      await changeRecents((list) => registerRecent(list, file, Date.now()));
+      return { data, file, downloaded: null };
+    },
+    ...(harness && 'showSaveFilePicker' in window ? { testing: opfsTesting() } : {}),
     async openExternal(url) {
       const safe = externalUrl(url);
       // Sin `opener` ni `referrer`: la pestaña nueva no tiene acceso a la app (spec, F-03).

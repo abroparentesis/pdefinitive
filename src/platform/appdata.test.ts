@@ -7,6 +7,7 @@ import {
   parseRecents,
   parseSettings,
   registerRecent,
+  replaceRecent,
   restoreFor,
   sameDocumentElsewhere,
   updateRecent,
@@ -96,6 +97,24 @@ describe('recent files v1', () => {
       pageCount: 3,
       position,
     });
+  });
+
+  test('replace: a file saved in place (web, its key changes) keeps its entry, first, with what it had', () => {
+    let list = registerRecent(registerRecent([], facts(1), 1), facts(2), 2);
+    list = updateRecent(list, facts(1).key, { identity: 'id:ab', pageCount: 12, position });
+    const saved = facts(1, { key: 'doc1.pdf|2000|99', size: 2000, modified: 99 });
+    const replaced = replaceRecent(list, facts(1).key, saved, 3);
+    expect(replaced.map((e) => e.key)).toEqual(['doc1.pdf|2000|99', facts(2).key]);
+    expect(replaced[0]).toMatchObject({
+      identity: 'id:ab',
+      pageCount: 12,
+      position,
+      size: 2000,
+      modified: 99,
+      openedAt: 3,
+    });
+    // Sin entrada anterior (no estaba en recientes), se registra como nueva.
+    expect(replaceRecent([], 'otra', saved, 4)[0]).toMatchObject({ key: saved.key, identity: null });
   });
 
   test('forget removes the entry', () => {

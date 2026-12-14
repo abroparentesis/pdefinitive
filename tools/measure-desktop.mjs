@@ -749,7 +749,8 @@ async function writePhase() {
       // D-02: el resaltado, aplicado a los bytes guardados en un documento aparte.
       const highlight = { subtype: 'Highlight', name: 'pdefinitive-medida', color: ${JSON.stringify(YELLOW)}, quads: [${JSON.stringify(RECT)}] };
       const bytes = await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]);
-      return { ok: await platform.saveAs(bytes, 'copy á.pdf'), bytes: bytes.length };
+      const target = { key: '', name: 'copy á.pdf', folder: null, size: 0, modified: 0, ref: null };
+      return { ok: (await platform.saveAs(target, async () => bytes)) !== null, bytes: bytes.length };
     })()`);
     await cdp.send('Fetch.disable', {}, pageSession);
     result.save.dialogs_replaced = dialogs;

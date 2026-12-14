@@ -26,7 +26,7 @@ export const MARK_ENGINE_READY = 'pdefinitive:engine-ready';
  * CA5, en todos los tests: toda petición del navegador (páginas y Workers) es del propio origen.
  * Se escucha en el contexto para no perder las del Worker del motor.
  */
-export const test = base.extend<{ requests: string[]; tmp: string }>({
+export const test = base.extend<{ requests: string[]; tmp: string; openPicker: void }>({
   // Carpeta temporal propia del test, con copias de los fixtures; se borra al terminar.
   // eslint-disable-next-line no-empty-pattern -- Playwright exige el patrón de objeto en una fixture
   tmp: async ({}, use) => {
@@ -34,6 +34,18 @@ export const test = base.extend<{ requests: string[]; tmp: string }>({
     await use(dir);
     rmSync(dir, { recursive: true, force: true });
   },
+  // Playwright no contesta el selector de abrir de File System Access (no le llega como
+  // `filechooser`): sin él, Chromium abre con el <input>, como Firefox. Guardar en el sitio se prueba
+  // con un handle del OPFS (`useOpfs`, spec 002).
+  openPicker: [
+    async ({ context }, use) => {
+      await context.addInitScript(() => {
+        Object.defineProperty(window, 'showOpenFilePicker', { value: undefined, configurable: true });
+      });
+      await use();
+    },
+    { auto: true },
+  ],
   requests: [
     async ({ context, page, baseURL }, use) => {
       const urls: string[] = [];

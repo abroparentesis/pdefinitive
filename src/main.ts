@@ -11,9 +11,11 @@ const engine = new Engine();
 // Guardar comprueba antes con el motor que los bytes abren (D-04).
 const verify = (data: Uint8Array) => engine.verify(data);
 const inTauri = '__TAURI_INTERNALS__' in window;
+// Gancho de pruebas (D-03): solo con `?harness` en la URL.
+const harness = new URLSearchParams(location.search).has('harness');
 const platform: Platform = inTauri
   ? (await import('./platform/tauri')).createTauriPlatform({ verify })
-  : createWebPlatform({ verify });
+  : createWebPlatform({ verify, harness });
 engine.ready.then(
   () => performance.mark(MARK_ENGINE_READY),
   () => {},
@@ -24,5 +26,5 @@ installThemeCss();
 
 mount(App, {
   target: document.getElementById('app')!,
-  props: { platform, engine, harness: new URLSearchParams(location.search).has('harness') },
+  props: { platform, engine, harness },
 });

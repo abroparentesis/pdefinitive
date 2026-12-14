@@ -18,6 +18,7 @@ import {
   notYetImplemented,
   type OpenedFile,
   type Platform,
+  type SaveTarget,
   type VerifyPdf,
 } from './platform';
 import { externalUrl } from './external';
@@ -59,6 +60,33 @@ async function load(info: FileInfo): Promise<OpenedFile> {
     ref: info.path,
   };
 }
+
+/** Escritura atómica en Rust (constitución §3). Con `mark` (`<tamaño>:<fecha>`, Guardar), si el
+ *  fichero cambió fuera no escribe (`changed`). Devuelve el fichero escrito, ya en recientes. */
+async function writeAtomic(
+  path: string,
+  data: Uint8Array,
+  sha256: string,
+  mark: string | null,
+): Promise<FileInfo> {
+  const headers: Record<string, string> = { 'x-path': encodeURIComponent(path), 'x-sha256': sha256 };
+  if (mark) headers['x-mark'] = mark;
+  try {
+    return await invoke<FileInfo>('write_atomic', data, { headers });
+  } catch (error) {
+    throw WriteError.from(error); // solo lectura, bloqueado, cambiado, disco lleno… (src-tauri/src/lib.rs)
+  }
+}
+
+/** El fichero tal como quedó, para la pestaña: la ruta es su clave y su referencia. */
+const savedFile = (info: FileInfo): SaveTarget => ({
+  key: info.path,
+  name: info.name,
+  folder: info.folder,
+  size: info.size,
+  modified: info.modified,
+  ref: info.path,
+});
 
 export function createTauriPlatform({ verify }: { verify: VerifyPdf }): Platform {
   return {
@@ -123,19 +151,21 @@ export function createTauriPlatform({ verify }: { verify: VerifyPdf }): Platform
         }
       });
     },
-    async saveAs(data, suggestedName) {
-      // D-04: antes del diálogo, para que unos bytes ilegibles no lleguen a Rust.
+    async save(file, produce) {
+      // Rust compara la marca (tamaño y fecha) antes de escribir y antes de renombrar: `changed`.
+      const data = await produce();
       const sha256 = await checkedSave(data, verify);
-      const path = await call<string | null>('save_dialog', { suggestedName });
-      if (!path) return false;
-      try {
-        await invoke('write_atomic', data, {
-          headers: { 'x-path': encodeURIComponent(path), 'x-sha256': sha256 },
-        });
-      } catch (error) {
-        throw WriteError.from(error); // solo lectura, bloqueado, no permitida… (src-tauri/src/lib.rs)
-      }
-      return true;
+      const info = await writeAtomic(String(file.ref), data, sha256, `${file.size}:${file.modified}`);
+      return { data, file: savedFile(info), downloaded: null };
+    },
+    async saveAs(file, produce) {
+      // D-04: antes del diálogo, para que unos bytes ilegibles no lleguen a Rust.
+      const data = await produce();
+      const sha256 = await checkedSave(data, verify);
+      const path = await call<string | null>('save_dialog', { suggestedName: file.name });
+      if (!path) return null;
+      const info = await writeAtomic(path, data, sha256, null);
+      return { data, file: savedFile(info), downloaded: null };
     },
     async openExternal(url) {
       const safe = externalUrl(url);

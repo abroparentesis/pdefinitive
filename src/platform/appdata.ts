@@ -91,6 +91,19 @@ export function registerRecent(list: readonly RecentFile[], file: FileFacts, now
   return [entry, ...list.filter((e) => e.key !== file.key)].slice(0, MAX_RECENTS);
 }
 
+/** Un fichero guardado cuya clave cambia (en la web, la clave lleva el tamaño y la fecha): su entrada
+ *  pasa a la clave nueva, la primera, con su identidad, sus páginas y su posición. */
+export function replaceRecent(
+  list: readonly RecentFile[],
+  oldKey: string,
+  file: FileFacts,
+  now: number,
+): RecentFile[] {
+  const previous = list.find((e) => e.key === oldKey);
+  const rest = list.filter((e) => e.key !== oldKey && e.key !== file.key);
+  return registerRecent(previous ? [{ ...previous, key: file.key }, ...rest] : rest, file, now);
+}
+
 /** Actualiza identidad, páginas y posición de una entrada que ya existe. Nunca añade una. */
 export function updateRecent(list: readonly RecentFile[], key: string, patch: RecentPatch): RecentFile[] {
   return list.map((e) => (e.key === key ? { ...e, ...patch } : e));

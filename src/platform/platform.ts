@@ -25,6 +25,41 @@ export interface OpenRequestEvents {
   error(error: ReadError, name: string): void;
 }
 
+/** Lo que hace falta para guardar en un fichero ya abierto: sus datos y su referencia, sin bytes.
+ *  `size` y `modified` son su marca: Guardar comprueba que siguen igual (spec 002, CA12 y CA13). */
+export type SaveTarget = FileFacts & { ref: unknown };
+
+/** Produce los bytes que se guardan (D-02: el motor, desde un documento aparte). La plataforma lo
+ *  llama en su momento: Guardar, tras el permiso y la marca; Guardar como, antes del diálogo. */
+export type ProduceBytes = () => Promise<Uint8Array<ArrayBuffer>>;
+
+export interface SaveResult {
+  /** Lo que se escribió (para `markSaved`). */
+  data: Uint8Array<ArrayBuffer>;
+  /** El fichero de la pestaña tras guardar: el mismo con su marca nueva o, con Guardar como, el
+   *  nuevo. Si se descargó una copia, el mismo, que no cambia; su referencia lleva la copia, para
+   *  releerla si cae el motor (CA17). */
+  file: SaveTarget;
+  /** Nombre de la copia descargada (web sin File System Access); `null` si se escribió el fichero. */
+  downloaded: string | null;
+}
+
+/** Gancho de pruebas de guardar en la web (D-03; spec 002, tasks.md, «Gancho de pruebas»): solo con
+ *  `?harness` y solo en Chromium, que tiene File System Access y OPFS. */
+export interface PlatformTesting {
+  /** Pone estos bytes en un fichero del OPFS con ese nombre y lo da con su handle: la pestaña lo
+   *  toma como su fichero (`useOpfs`). */
+  opfsFile(name: string, data: Uint8Array): Promise<SaveTarget>;
+  /** El siguiente Guardar como escribe en un fichero del OPFS con ese nombre, sin selector. */
+  saveAsTarget(name: string): Promise<void>;
+  /** Los bytes de un fichero del OPFS; `null` si no existe. */
+  opfsBytes(name: string): Promise<Uint8Array | null>;
+  /** Cambia un fichero del OPFS como lo haría otra app (CA13). */
+  writeOpfs(name: string, data: Uint8Array): Promise<void>;
+  /** El siguiente `createWritable` (`permission`) o `write` (`quota`) falla así (CA13). */
+  failNextWrite(kind: 'permission' | 'quota'): void;
+}
+
 export interface SavedSignature {
   version: 1;
   png: Uint8Array;
@@ -38,8 +73,8 @@ export interface Platform {
   startupFile(): Promise<OpenedFile | null>;
   /** Escucha lo soltado y la instancia única. Devuelve la función que deja de escuchar. */
   onOpenRequest(events: OpenRequestEvents): () => void;
-  /** Vuelve a leer un fichero ya abierto (otra contraseña, P5). */
-  reopen(file: OpenedFile): Promise<OpenedFile>;
+  /** Vuelve a leer un fichero ya abierto (otra contraseña, P5; caída del motor, F-06). */
+  reopen(file: SaveTarget): Promise<OpenedFile>;
   /** Abre un reciente: en el escritorio, sin diálogo; en la web, por el diálogo (el navegador no deja
    *  reabrir un fichero sin que el usuario lo elija). `null` si se cancela. */
   openRecent(entry: RecentFile): Promise<OpenedFile | null>;
@@ -54,15 +89,22 @@ export interface Platform {
   saveSettings(settings: Settings): Promise<void>;
   /** Al cerrar la app: `flush` guarda lo pendiente antes de que se cierre (escritorio). */
   onClose(flush: () => Promise<void>): void;
-  /** `false` si se cancela. */
-  saveAs(data: Uint8Array, suggestedName: string): Promise<boolean>;
+  /**
+   * Guardar (spec 002, F-11): escribe en el fichero abierto, si sigue como se abrió o se guardó (si no,
+   * `changed` sin escribir). En la web sin File System Access, descarga una copia.
+   */
+  save(file: SaveTarget, produce: ProduceBytes): Promise<SaveResult>;
+  /** Guardar como: escribe en el destino que se elija, con el nombre de `file` como propuesta. `null`
+   *  si se cancela. En la web sin File System Access, descarga una copia, como Guardar. */
+  saveAs(file: SaveTarget, produce: ProduceBytes): Promise<SaveResult | null>;
+  /** Solo con `?harness` en la web de Chromium (D-03). */
+  testing?: PlatformTesting;
   /** Abre un enlace externo ya confirmado y comprobado (`externalUrl`): en el escritorio, en el
    *  navegador del sistema; en la web, en una pestaña nueva sin acceso a la app. La app no hace la
    *  petición (RNF-04). */
   openExternal(url: string): Promise<void>;
 
   // Declarado; se implementa en su funcionalidad.
-  save(file: OpenedFile, data: Uint8Array): Promise<void>; // F-11
   signatures(): Promise<SavedSignature[]>; // F-13
   saveSignature(signature: SavedSignature): Promise<void>;
 }
@@ -93,9 +135,18 @@ export class ReadError extends Error {
 
 /** Por qué no se pudo guardar. El texto lo pone la interfaz (i18n) a partir del código. */
 // D-04: `not_a_pdf`, los bytes no abren en el motor (no llegan a escribirse); `integrity`, lo que quedó
-// en el temporal no tiene el SHA-256 de lo que se mandó (Rust no sustituye el destino).
+// en el temporal no tiene el SHA-256 de lo que se mandó (Rust no sustituye el destino). Spec 002:
+// `disk_full`, sin sitio o sin cuota; `changed`, el fichero cambió fuera de la app (no se escribe).
 export type WriteErrorCode =
-  'read_only' | 'locked' | 'permission_denied' | 'not_allowed' | 'not_a_pdf' | 'integrity' | 'other';
+  | 'read_only'
+  | 'locked'
+  | 'permission_denied'
+  | 'not_allowed'
+  | 'not_a_pdf'
+  | 'integrity'
+  | 'disk_full'
+  | 'changed'
+  | 'other';
 const WRITE_ERROR_CODES: readonly string[] = [
   'read_only',
   'locked',
@@ -103,6 +154,8 @@ const WRITE_ERROR_CODES: readonly string[] = [
   'not_allowed',
   'not_a_pdf',
   'integrity',
+  'disk_full',
+  'changed',
   'other',
 ];
 
@@ -135,9 +188,6 @@ export class NotImplemented extends Error {
 
 /** Lo que aún no existe en ninguna plataforma: igual en las dos. */
 export const notYetImplemented = {
-  save: async () => {
-    throw new NotImplemented('F-11');
-  },
   signatures: async () => [],
   saveSignature: async () => {
     throw new NotImplemented('F-13');

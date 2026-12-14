@@ -608,7 +608,10 @@ async function checks() {
         const before = readFileSync(p2);
         const bad = await page.evaluate(async () => {
           try {
-            await window.__harness.platform.saveAs(new TextEncoder().encode('esto no es un PDF'), 'p2.pdf');
+            const target = { key: 'p2.pdf', name: 'p2.pdf', folder: null, size: 0, modified: 0, ref: null };
+            await window.__harness.platform.saveAs(target, async () =>
+              new TextEncoder().encode('esto no es un PDF'),
+            );
             return { ok: true };
           } catch (error) {
             return { ok: false, code: error?.code };
@@ -634,7 +637,8 @@ async function checks() {
             quads: [{ left: 72, bottom: 715, right: 330, top: 770 }],
           };
           const bytes = await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]);
-          const ok = await platform.saveAs(bytes, 'p2.pdf');
+          const target = { key: 'p2.pdf', name: 'p2.pdf', folder: null, size: 0, modified: 0, ref: null };
+          const ok = (await platform.saveAs(target, async () => bytes)) !== null;
           const reread = new Uint8Array(await window.__TAURI_INTERNALS__.invoke('read_file', { path }));
           const rereadBytes = reread.length; // open() se lleva el búfer al Worker
           const reopened = await engine.open(reread);
