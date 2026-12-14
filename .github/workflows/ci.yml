@@ -3,7 +3,8 @@
 # corpus se saltan: corpus/ no está en git.
 # macOS no corre en los pushes a una rama ni en los pull requests (decisión del arquitecto con el
 # mantenedor, 2026-12-14): en esta cuenta nunca recibía máquina y dejaba la CI en rojo. Corre a mano
-# (workflow_dispatch), con las etiquetas de versión (v*) y una vez a la semana (schedule).
+# (workflow_dispatch), con las etiquetas de versión (v*) y una vez a la semana (schedule), en
+# macos-15: GitHub retiró la imagen macos-14 el 2026-11-02.
 name: CI
 
 on:
@@ -97,12 +98,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-14, ubuntu-24.04]
+        os: [windows-latest, macos-15, ubuntu-24.04]
         # Sin macOS en los pushes a una rama y en los pull requests (ver la cabecera). En los demás
         # casos la exclusión nombra un sistema que no está en la lista y no quita nada. El binario no
         # va en un `include` de la matriz: un `include` vuelve a añadir lo excluido.
         exclude:
-          - os: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))) && 'macos-14' || 'ninguno' }}
+          - os: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))) && 'macos-15' || 'ninguno' }}
     runs-on: ${{ matrix.os }}
     env:
       BINARY: ${{ startsWith(matrix.os, 'windows') && 'pdefinitive.exe' || 'pdefinitive' }}

@@ -24,7 +24,7 @@
   - Cerrar el editor mete el texto en la cola de la pestaña al momento, aunque la nota aún se esté creando. Antes, un Ctrl+Z en ese intervalo ocultaba la nota y el texto entraba después como otro paso. Lo demuestra `state.test.ts`.
   - El arnés: `history()` y lo guardado que leen los tests esperan a que esa cola quede vacía (`settled()`).
 - CI:
-  - macOS sale de los pushes y de los PR. Corre con `workflow_dispatch`, con las etiquetas `v*` y los lunes a las 06:00 UTC, en `macos-14`: en la cuenta nueva no recibía máquina y dejaba la CI en rojo.
+  - macOS sale de los pushes y de los PR. Corre con `workflow_dispatch`, con las etiquetas `v*` y los lunes a las 06:00 UTC, en `macos-15`: en la cuenta nueva no recibía máquina y dejaba la CI en rojo. Primero se puso `macos-14`, pero GitHub retiró esa imagen el 2026-11-02 («The configuration 'macos-14-arm64-us-default' is not supported»).
   - Pasada de tiempos. Los tests que miden un tiempo de reloj (etiqueta `@tiempo`: CA4 de teselas, CA7, CA8 y CA1) corren aparte con un solo worker, en local (`tools/suite.mjs`, paso `playwright-tiempos`) y en la CI.
     - El motivo: en la primera suite del tramo, CA4 a 400 % con dpr 1,5 tardó 312 ms con cuatro workers y el recorrido del corpus a la vez. Solo tarda 85–102 ms.
     - No cambia ningún plazo ni umbral. AGENTS.md lo dice en «Suite completa».
@@ -50,7 +50,7 @@
 **Abierto.**
 - Ctrl+S y Ctrl+Mayús+S, en el tramo 3. Lo guardado en los tests sigue siendo el `save` de H0.
 - Hasta T-23, si cae el Worker, el historial de la pestaña empieza de cero.
-- Ver el job de macOS en `macos-14`, lanzando el workflow a mano.
+- Ver el job de macOS en `macos-15`, lanzando el workflow a mano.
 
 ## 2026-12-11 — H2, tramo 1: marcar, vista Anotaciones y deshacer
 
