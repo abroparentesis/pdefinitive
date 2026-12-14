@@ -101,6 +101,20 @@ const STEPS = [
           ? 'en la CI no se mide el escritorio'
           : null,
   },
+  // Guardar en la app de escritorio (spec 002, tramo 3): mismo fichero, Guardar como, fallos de
+  // escritura, contraseña, caída del Worker, cierre con cambios y el gancho de pausa de Rust.
+  {
+    name: 'escritorio-guardar',
+    seconds: 300,
+    command: ['node', 'tools/desktop-save-checks.mjs'],
+    requires: 'tauri-build',
+    skipIf: () =>
+      process.platform !== 'win32'
+        ? 'solo Windows (WebView2)'
+        : process.env.CI
+          ? 'en la CI no se mide el escritorio'
+          : null,
+  },
 ];
 
 mkdirSync(join(ROOT, '.arnes'), { recursive: true });

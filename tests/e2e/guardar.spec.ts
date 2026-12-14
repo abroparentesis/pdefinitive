@@ -226,6 +226,16 @@ test('CA13: with OPFS, a refused permission or a full quota leaves the file as i
   await page.keyboard.press('h');
   await expect(unsaved(page)).toBeVisible();
   const alert = page.getByRole('alert');
+  // Lo que hay en el OPFS: tras un fallo, ningún fichero de intercambio (.crswap) a medias.
+  const opfsNames = () =>
+    page.evaluate(async () => {
+      const root = (await navigator.storage.getDirectory()) as unknown as { keys(): AsyncIterable<string> };
+      const names: string[] = [];
+      for await (const name of root.keys()) names.push(name);
+      return names.sort();
+    });
+  const failures: { kind: string; before: string; after: string; files: string[] }[] = [];
+  const before = sha256((await opfsBytes(page, 'texto.pdf'))!);
 
   // Permiso denegado y cuota agotada (simulados): el fichero, igual; el documento, con sus cambios.
   for (const [kind, text] of [
@@ -237,7 +247,10 @@ test('CA13: with OPFS, a refused permission or a full quota leaves the file as i
     await expect(alert).toContainText('No se ha guardado «texto.pdf».');
     await expect(alert).toContainText(text);
     await expect(alert.getByRole('button', { name: 'Descargar una copia' })).toBeVisible();
-    expect(sha256((await opfsBytes(page, 'texto.pdf'))!), kind).toBe(sha256(original));
+    const after = sha256((await opfsBytes(page, 'texto.pdf'))!);
+    failures.push({ kind, before, after, files: await opfsNames() });
+    expect(after, kind).toBe(sha256(original));
+    expect(await opfsNames()).toEqual(['texto.pdf']);
     await expect(unsaved(page)).toBeVisible();
     expect(await history(page)).toEqual({ undo: 1, redo: 0 });
   }
@@ -262,6 +275,14 @@ test('CA13: with OPFS, a refused permission or a full quota leaves the file as i
   await expect(alert).toContainText('«texto.pdf» ha cambiado fuera de la app.');
   await expect(alert).toContainText('No se ha escrito nada');
   expect(Array.from((await opfsBytes(page, 'texto.pdf'))!)).toEqual(outside);
+  failures.push({
+    kind: 'changed',
+    before: sha256(new Uint8Array(outside)),
+    after: sha256((await opfsBytes(page, 'texto.pdf'))!),
+    files: await opfsNames(),
+  });
+  expect(await opfsNames()).toEqual(['texto.pdf']);
+  recordFigure(browserName, 'ca13-fallos', failures);
   await expect(unsaved(page)).toBeVisible();
   await page.evaluate(() => (window as unknown as HarnessWindow).__harness.saveAsTarget('copia.pdf'));
   await alert.getByRole('button', { name: 'Guardar como…' }).click();
@@ -574,4 +595,95 @@ test('CA17: with two tabs with unsaved changes the Worker is killed: both reopen
   await expect(unsaved(page)).toHaveCount(0);
   await expect.poll(() => engineKinds(page)).toEqual([]);
   expect(await history(page)).toEqual({ undo: 0, redo: 0 });
+});
+
+test('T-24: tramo 3 end to end: annotate, Save, a note and Save in the menu, Save as, close with changes and Save, reopen; every request is same-origin', async ({
+  page,
+  tmp,
+  browserName,
+  requests,
+  baseURL,
+}) => {
+  const path = fixtureCopy(tmp, 'texto.pdf', 'recorrido.pdf');
+  const original = new Uint8Array(readFileSync(path));
+  const chromium = browserName === 'chromium';
+  // Chromium escribe en un fichero del OPFS; Firefox descarga una copia en cada guardado.
+  const downloads: import('@playwright/test').Download[] = [];
+  page.on('download', (d) => downloads.push(d));
+  const written = async (name: string, count: number): Promise<Uint8Array> => {
+    if (chromium) return (await opfsBytes(page, name))!;
+    await expect.poll(() => downloads.length).toBe(count);
+    expect(downloads[count - 1].suggestedFilename()).toBe(name);
+    return new Uint8Array(readFileSync((await downloads[count - 1].path())!));
+  };
+  const clean = () =>
+    expect
+      .poll(() => page.evaluate(() => (window as unknown as HarnessWindow).__harness.dirty()))
+      .toBe(false);
+  await page.goto('/?harness');
+  await openPainted(page, path);
+  if (chromium)
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('recorrido.pdf'));
+
+  // Anotar y Guardar (Ctrl+S).
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await expect(unsaved(page)).toBeVisible();
+  await page.keyboard.press('Control+S');
+  await clean();
+  await expect(unsaved(page)).toHaveCount(0);
+  const first = await written('recorrido.pdf', 1);
+  expect(startsWith(first, original)).toBe(true);
+
+  // Otro cambio (un resaltado con su nota) y Guardar del menú: lo nuevo va detrás de lo guardado.
+  await dragLine(page, 1, LINE(2));
+  await page.keyboard.press('n');
+  await page.keyboard.type('Nota del recorrido');
+  await page.keyboard.press('Control+Enter');
+  await expect(noteEditor(page)).toHaveCount(0);
+  await page.getByRole('button', { name: 'Menú' }).click();
+  await menuItem(page, /^Guardar(?! como)/).click();
+  await clean();
+  const second = await written('recorrido.pdf', 2);
+  expect(startsWith(second, first)).toBe(true);
+
+  // Guardar como (Ctrl+Shift+S): en Chromium, otro fichero, y la pestaña pasa a él.
+  const copyName = chromium ? 'recorrido-copia.pdf' : 'recorrido.pdf';
+  if (chromium)
+    await page.evaluate(() =>
+      (window as unknown as HarnessWindow).__harness.saveAsTarget('recorrido-copia.pdf'),
+    );
+  await page.keyboard.press('Control+Shift+S');
+  if (chromium) await expect(activeTab(page)).toHaveText('recorrido-copia.pdf');
+  const third = await written(copyName, 3);
+  expect((await annotationsIn(third))[0].map((a) => a.subtype)).toEqual(['Highlight', 'Highlight']);
+  if (chromium) expect(sha256((await opfsBytes(page, 'recorrido.pdf'))!)).toBe(sha256(second));
+
+  // Cerrar la pestaña con cambios: la pregunta, y Guardar escribe y cierra.
+  await dragLine(page, 1, LINE(3));
+  await page.keyboard.press('u');
+  await expect(unsaved(page)).toBeVisible();
+  await page.keyboard.press('Alt+W');
+  const dialog = page.getByRole('alertdialog');
+  await expect(dialog).toContainText(`¿Guardar los cambios de ${copyName}?`);
+  await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+  await expect(page.getByRole('tab')).toHaveCount(0);
+  const last = await written(copyName, 4);
+  expect(startsWith(last, third)).toBe(true);
+
+  // Reabrir lo guardado: las tres marcas; la nota, en /Contents con su Popup y sin /T.
+  const reopened = join(tmp, 'reabierto.pdf');
+  writeFileSync(reopened, last);
+  await openPainted(page, reopened);
+  await expect.poll(() => engineKinds(page)).toEqual(['Highlight', 'Highlight', 'Underline']);
+  const notes = await savedNotes(page, 1, last);
+  expect(notes.filter((n) => n.contents !== '').map((n) => [n.subtype, n.contents])).toEqual([
+    ['Highlight', 'Nota del recorrido'],
+    ['Popup', 'Nota del recorrido'],
+  ]);
+  for (const n of notes) expect(n.title).toBe('');
+
+  // Toda petición del recorrido es del propio origen (la fixture lo comprueba también al final).
+  const origin = new URL(baseURL!).origin;
+  expect(requests.filter((u) => !/^(blob|data):/.test(u) && new URL(u).origin !== origin)).toEqual([]);
 });

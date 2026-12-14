@@ -177,11 +177,12 @@ export async function launch({
   cdp = true,
   exe = EXE,
   browserArgs = [],
+  env: extraEnv = {},
 }) {
   if (mode === 'release' && !existsSync(exe)) {
     throw new Error(`No existe ${exe}: compila antes (pnpm tauri build --no-bundle, o pnpm test)`);
   }
-  const env = { ...process.env, PDEFINITIVE_DATA_DIR: dataDir };
+  const env = { ...process.env, ...extraEnv, PDEFINITIVE_DATA_DIR: dataDir };
   const port = cdp ? await freePort() : null;
   const extra = [...(cdp ? [`--remote-debugging-port=${port}`] : []), ...browserArgs];
   if (extra.length) env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = extra.join(' ');

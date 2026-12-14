@@ -1,0 +1,817 @@
+// Comprobaciones de guardar en la app de escritorio por CDP (spec 002, tramo 3: T-22 y T-24). Solo
+// Windows (WebView2), sobre el build de release (antes: `pnpm tauri build --no-bundle`).
+//   node tools/desktop-save-checks.mjs [--output .arnes/h2-desktop-save.json]
+// Todo sobre copias en una carpeta temporal y con una carpeta de datos temporal (nunca la del usuario).
+// El diálogo nativo de «Guardar como» se contesta de verdad, por UI Automation (escribe la ruta y pulsa
+// Guardar), para que Rust la reciba como la elige el usuario (D-01).
+// Sesión principal (recargada con `?harness`):
+//   guardar (CA8, CA22)          Ctrl+S en el mismo fichero: anexo incremental, sin temporales; lo
+//                                creado y deshecho antes de guardar no llega al fichero (D-02)
+//   guardar-otra-vez (CA8)       otro cambio y Ctrl+S: el fichero empieza por el guardado anterior
+//   guardar-como (CA9)           Ctrl+Shift+S a un fichero nuevo: el original no cambia y la pestaña
+//                                pasa al nuevo
+//   bloqueado (CA12)             otra app tiene el fichero abierto sin compartir: no se escribe, se
+//                                avisa, y al soltarlo se guarda
+//   solo-lectura (CA12)          fichero de solo lectura: no se escribe y se avisa
+//   cambiado-fuera (CA12, CA13)  cambiado por otra app: Guardar avisa y no escribe; su acción
+//                                «Guardar como…» guarda en otro fichero
+//   contrasena (CA14)            con contraseña: se guarda cifrado con la misma; si el cifrado no se
+//                                puede conservar (gancho de pruebas), no se escribe
+//   mil-paginas (CA10)           el PDF de 1.000 páginas (corpus/; sin él, se salta): anexo < 64 KB
+//   caida-con-cambios (CA17)     con dos pestañas con cambios cae el Worker: vuelven con sus cambios
+//   cerrar-con-cambios (CA15)    cerrar la ventana con dos pestañas con cambios: Cancelar la deja viva
+//                                pasado el plazo de gracia; luego No guardar y Guardar, y la app sale
+// Sesiones con el gancho de pausa de Rust (D-03, `PDEFINITIVE_SAVE_PAUSE`), matadas en mitad:
+//   caida-con-temporal (CA12)    tras escribir el temporal: el destino sigue igual
+//   arranque-limpia (CA12)       al arrancar, el temporal que quedó se borra
+//   caida-tras-renombrar (CA12)  tras renombrar: el destino está entero, con el cambio
+//   reabrir-tras-caida (CA12)    al volver a abrirlo se ve la anotación
+// Cada fallo apunta el hash del destino antes y después y los temporales que quedan (`failures`).
+// Al terminar no debe quedar ningún pdefinitive.exe.
+// Las funciones que se pasan a `page.evaluate` corren en la WebView2, con sus globales:
+/* global window, document */
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  appendFileSync,
+  chmodSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, dirname, join, resolve } from 'node:path';
+import { ROOT, appProcesses, connect, launch, processTree, sleep, waitForExit } from './cdp.mjs';
+import { FIXTURE_PASSWORD, KNOWN_LINE, TEXT_LINES } from './generate-fixtures.mjs';
+import { killTree } from './with-timeout.mjs';
+
+const args = process.argv.slice(2);
+const option = (name, fallback) => {
+  const i = args.indexOf(name);
+  return i >= 0 ? args[i + 1] : fallback;
+};
+const output = resolve(ROOT, option('--output', '.arnes/h2-desktop-save.json'));
+const FIXTURES = join(ROOT, 'fixtures');
+const THOUSAND = join(ROOT, 'corpus', 'derivado', 'pdf-cervantes-mil-paginas.pdf');
+const LINE = (k) => TEXT_LINES[0][k][1];
+const PROTECTED_LINE = 'Documento protegido con contraseña para las pruebas de Pdefinitive.';
+const TEMP = /\.pdefinitive-[0-9a-f]{16}\.tmp$/;
+// Textos de la interfaz, en español o en inglés según el idioma del sistema.
+const TEXT = {
+  readOnly: /solo lectura|read-only/,
+  locked: /Otra aplicación tiene el fichero abierto|Another app has the file open/,
+  changed: /ha cambiado fuera de la app|has changed outside the app/,
+  encryption: /No se puede conservar la contraseña|password cannot be kept/,
+  save: /^(Guardar|Save)$/,
+  discard: /^(No guardar|Don’t save)$/,
+  cancel: /^(Cancelar|Cancel)$/,
+};
+
+const results = [];
+const failures = [];
+const figures = {};
+async function check(name, criteria, run) {
+  const t0 = Date.now();
+  console.log(`… ${name}`); // progreso: si algo se cuelga, se sabe dónde
+  try {
+    const details = (await run()) ?? {};
+    results.push({ name, criteria, ok: true, s: (Date.now() - t0) / 1000, details });
+  } catch (error) {
+    results.push({
+      name,
+      criteria,
+      ok: false,
+      s: (Date.now() - t0) / 1000,
+      error: String(error?.message ?? error),
+    });
+  }
+}
+
+function assert(condition, message) {
+  if (!condition) throw new Error(message);
+}
+
+const sha = (path) =>
+  existsSync(path) ? createHash('sha256').update(readFileSync(path)).digest('hex') : null;
+const startsWith = (data, prefix) =>
+  data.length > prefix.length && data.subarray(0, prefix.length).equals(prefix);
+
+/** Espera a que `condition()` se cumpla, hasta `ms`. */
+async function until(condition, ms, message) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    let value;
+    try {
+      value = await condition();
+    } catch {
+      value = false;
+    }
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`plazo agotado: ${message}`);
+    await sleep(100);
+  }
+}
+
+async function waitExit(app, ms) {
+  if (app.exitCode !== null) return true;
+  return Promise.race([new Promise((r) => app.once('exit', () => r(true))), sleep(ms).then(() => false)]);
+}
+
+/** PowerShell sin perfil, con variables de entorno de más; devuelve el proceso. */
+const powershell = (script, env = {}) =>
+  spawn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+
+// Contesta el diálogo nativo de guardar de la app (proceso PD_PID) con la ruta PD_PATH. El diálogo se
+// encuentra por UI Automation; su campo «Nombre» (Edit 1001) y sus botones (Button 1, Guardar; 2,
+// Cancelar) son controles Win32 que no ofrecen los patrones de UI Automation: se escribe con
+// WM_SETTEXT y se pulsa con BM_CLICK. El diálogo se abre en la última carpeta del usuario: si la ruta
+// no se lee igual de vuelta, se pulsa Cancelar, nunca Guardar.
+const ANSWER_SAVE_DIALOG = `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Add-Type -Namespace PD -Name Win -MemberDefinition '
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, string l);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, System.Text.StringBuilder l);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
+[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
+'
+$A = [System.Windows.Automation.AutomationElement]
+$scope = [System.Windows.Automation.TreeScope]
+function Find-Control($root, $class, $id) {
+  $c1 = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, $class)
+  $c2 = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, $id)
+  $root.FindFirst($scope::Descendants, (New-Object System.Windows.Automation.AndCondition($c1, $c2)))
+}
+$byPid = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, [int]$env:PD_PID)
+$byClass = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
+$deadline = (Get-Date).AddSeconds(20)
+$dialog = $null
+while (-not $dialog -and (Get-Date) -lt $deadline) {
+  foreach ($w in $A::RootElement.FindAll($scope::Children, $byPid)) {
+    if ($w.Current.ClassName -eq '#32770') { $dialog = $w; break }
+    $inner = $w.FindFirst($scope::Children, $byClass)
+    if ($inner) { $dialog = $inner; break }
+  }
+  if (-not $dialog) { Start-Sleep -Milliseconds 200 }
+}
+if (-not $dialog) { Write-Output 'sin dialogo'; exit 2 }
+$edit = $null
+while (-not $edit -and (Get-Date) -lt $deadline) {
+  $edit = Find-Control $dialog 'Edit' '1001'
+  if (-not $edit) { Start-Sleep -Milliseconds 200 }
+}
+$save = Find-Control $dialog 'Button' '1'
+$cancel = Find-Control $dialog 'Button' '2'
+if (-not $edit -or -not $save -or -not $cancel) { Write-Output 'sin campo o sin botones'; exit 3 }
+$hEdit = [IntPtr]$edit.Current.NativeWindowHandle
+$hDialog = [IntPtr]$dialog.Current.NativeWindowHandle
+[void][PD.Win]::SendMessage($hEdit, 0x000C, [IntPtr]::Zero, $env:PD_PATH)
+$read = New-Object System.Text.StringBuilder 2048
+[void][PD.Win]::SendMessage($hEdit, 0x000D, [IntPtr]2048, $read)
+$button = if ($read.ToString() -eq $env:PD_PATH) { $save } else { $cancel }
+[void][PD.Win]::PostMessage([IntPtr]$button.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
+$deadline = (Get-Date).AddSeconds(10)
+while ([PD.Win]::IsWindow($hDialog) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
+if ([PD.Win]::IsWindow($hDialog)) { Write-Output 'el dialogo sigue abierto'; exit 4 }
+if ($button -eq $cancel) { Write-Output "ruta no escrita: [$($read.ToString())]"; exit 5 }
+Write-Output 'ok'
+`;
+
+async function answerSaveDialog(app, path) {
+  const child = powershell(ANSWER_SAVE_DIALOG, { PD_PID: String(app.pid), PD_PATH: path });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (out += d));
+  const code = await new Promise((r) => child.on('exit', r));
+  assert(code === 0, `diálogo de guardar: ${out.trim()} (código ${code})`);
+}
+
+// Abre el fichero PD_PATH sin compartir (como otra app que lo tiene abierto) hasta que se la mate.
+const HOLD_FILE = `
+$f = [System.IO.File]::Open($env:PD_PATH, 'Open', 'ReadWrite', 'None')
+Write-Output 'held'
+Start-Sleep -Seconds 600
+`;
+
+async function holdOpen(path) {
+  const child = powershell(HOLD_FILE, { PD_PATH: path });
+  let out = '';
+  child.stdout.on('data', (d) => (out += d));
+  child.stderr.on('data', (d) => (out += d));
+  await until(() => out.includes('held') || child.exitCode !== null, 15_000, 'el fichero no se abrió');
+  assert(out.includes('held'), `no se pudo abrir sin compartir: ${out.trim()}`);
+  return child;
+}
+
+async function checks() {
+  const work = mkdtempSync(join(tmpdir(), 'pdefinitive-guardar-'));
+  const temps = () => readdirSync(work).filter((n) => TEMP.test(n));
+  const copy = (fixture, name) => {
+    const path = join(work, name);
+    copyFileSync(fixture, path);
+    return path;
+  };
+  /** Un fallo de guardar: el hash del destino antes y después y los temporales que quedan. */
+  const failure = (name, criteria, path, before) => {
+    const entry = { name, criteria, file: basename(path), before, after: sha(path), temps: temps() };
+    failures.push(entry);
+    assert(entry.after === before, `${name}: el destino cambió`);
+    assert(entry.temps.length === 0, `${name}: temporales ${entry.temps}`);
+    return entry;
+  };
+  const apps = [];
+  let browser;
+  const disconnect = async () => {
+    await browser?.close().catch(() => {});
+    browser = undefined;
+  };
+
+  try {
+    const data = join(work, 'datos');
+    mkdirSync(data);
+    const a = copy(join(FIXTURES, 'texto.pdf'), 'a.pdf');
+    const app = await launch({ args: [a], dataDir: data });
+    apps.push(app);
+    const session = await connect(app);
+    browser = session.browser;
+    const page = session.page;
+    await page.locator('[data-page="1"][data-state="painted"]').waitFor({ timeout: 30_000 });
+    // Recargada con `?harness` (como en desktop-checks.mjs): vuelve a abrir a.pdf, el argumento.
+    await page.goto(`${new URL(page.url()).origin}/?harness`, { timeout: 30_000 });
+    await page.waitForFunction(
+      () => !!window.__harness && !!document.querySelector('[data-page="1"][data-state="painted"]'),
+      null,
+      { timeout: 30_000 },
+    );
+
+    const tab = (name) => page.getByRole('tab', { name, exact: true });
+    const activeName = () =>
+      page.evaluate(() => {
+        const list = window.__harness.tabs();
+        const id = window.__harness.docId();
+        return list.find((t) => t.docId === id)?.name ?? null;
+      });
+    const dirty = () => page.evaluate(() => window.__harness.dirty());
+    const settled = () => page.evaluate(() => window.__harness.settled());
+    const history = () => page.evaluate(() => window.__harness.history());
+    const painted = (n = 1) =>
+      page.locator(`[data-page="${n}"][data-state="painted"]`).waitFor({ timeout: 30_000 });
+    const alert = (pattern) => page.locator('[role="alert"]').filter({ hasText: pattern });
+    /** Abre un fichero como «Abrir con» con la app ya abierta (instancia única) y espera a verlo. */
+    const openFile = async (path, password) => {
+      const other = await launch({ args: [path], dataDir: data, cdp: false });
+      assert(await waitExit(other, 15_000), 'el segundo lanzamiento no terminó');
+      if (password) {
+        const dialog = page.getByRole('dialog');
+        await dialog.locator('input').waitFor({ timeout: 15_000 });
+        await dialog.locator('input').fill(password);
+        await dialog.locator('input').press('Enter');
+        await dialog.waitFor({ state: 'detached', timeout: 15_000 });
+      }
+      await until(async () => (await activeName()) === basename(path), 15_000, `${basename(path)} activa`);
+      await painted();
+    };
+    /** Selecciona arrastrando el ratón un trozo de la capa de texto y lo marca con `key`. */
+    const mark = async (number, text, key) => {
+      const run = page.locator(`[data-text-layer="${number}"] > span`).filter({ hasText: text });
+      await run.scrollIntoViewIfNeeded();
+      const box = await run.boundingBox();
+      await page.mouse.move(box.x + 1, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
+      await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
+      await page.mouse.up();
+      await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 5000 });
+      await page.keyboard.press(key);
+      await settled();
+      assert(await dirty(), 'sin cambios tras marcar');
+    };
+    /** Ctrl+S y espera a que la pestaña quede sin cambios. */
+    const saveNow = async () => {
+      await page.keyboard.press('Control+S');
+      await until(async () => !(await dirty()), 15_000, 'Guardar no terminó');
+    };
+    /** Las anotaciones de un fichero en disco, leídas por el motor en un documento aparte. */
+    const onDisk = (path, pages = [0], password) =>
+      page.evaluate(
+        async ({ bytes, pages, password }) => {
+          const { engine } = window.__harness;
+          const doc = await engine.open(new Uint8Array(bytes), password);
+          try {
+            const out = [];
+            for (const p of pages) out.push((await engine.annotations(doc.id, p)).map((x) => x.subtype));
+            return out;
+          } finally {
+            await engine.close(doc.id);
+          }
+        },
+        { bytes: Array.from(readFileSync(path)), pages, password },
+      );
+
+    await check('guardar', 'CA8, CA22', async () => {
+      const original = readFileSync(a);
+      await mark(1, KNOWN_LINE, 'h');
+      // Creado y deshecho sin guardar entre medias: no debe llegar al fichero (CA8, D-02).
+      await mark(1, LINE(2), 'n');
+      await page.keyboard.type('secreto-escritorio');
+      await page.keyboard.press('Control+Enter');
+      await settled();
+      await page.keyboard.press('Control+Z');
+      await settled();
+      assert(
+        JSON.stringify(await history()) === '{"undo":1,"redo":1}',
+        `historial: ${JSON.stringify(await history())}`,
+      );
+      await saveNow();
+      const saved = readFileSync(a);
+      assert(startsWith(saved, original), 'no empieza por el original');
+      const text = saved.toString('latin1');
+      for (const form of [
+        'secreto-escritorio',
+        Buffer.from('﻿secreto-escritorio', 'utf16le').swap16().toString('latin1'),
+      ])
+        assert(!text.includes(form), 'el texto de lo deshecho está en el fichero');
+      assert(temps().length === 0, `temporales: ${temps()}`);
+      const annotations = await onDisk(a);
+      assert(JSON.stringify(annotations) === '[["Highlight"]]', `en disco: ${JSON.stringify(annotations)}`);
+      assert(JSON.stringify(await history()) === '{"undo":0,"redo":0}', 'el historial no se vació');
+      figures.anexo_fixture = {
+        original: original.length,
+        saved: saved.length,
+        annex: saved.length - original.length,
+      };
+      return figures.anexo_fixture;
+    });
+
+    await check('guardar-otra-vez', 'CA8', async () => {
+      const first = readFileSync(a);
+      await mark(1, LINE(3), 'u');
+      await saveNow();
+      const saved = readFileSync(a);
+      assert(startsWith(saved, first), 'no empieza por el guardado anterior');
+      assert(temps().length === 0, `temporales: ${temps()}`);
+      const annotations = await onDisk(a);
+      assert(
+        JSON.stringify(annotations) === '[["Highlight","Underline"]]',
+        `en disco: ${JSON.stringify(annotations)}`,
+      );
+      return { annex: saved.length - first.length };
+    });
+
+    await check('guardar-como', 'CA9', async () => {
+      const before = sha(a);
+      const target = join(work, 'a-copia.pdf');
+      await mark(1, LINE(4), 'x');
+      await page.keyboard.press('Control+Shift+S');
+      await answerSaveDialog(app, target);
+      await until(
+        async () => (await activeName()) === 'a-copia.pdf',
+        15_000,
+        'la pestaña no pasó a la copia',
+      );
+      assert(!(await dirty()), 'quedan cambios tras Guardar como');
+      assert(sha(a) === before, 'el original cambió');
+      assert(startsWith(readFileSync(target), readFileSync(a)), 'la copia no empieza por el original');
+      const annotations = await onDisk(target);
+      assert(
+        JSON.stringify(annotations) === '[["Highlight","Underline","StrikeOut"]]',
+        `en la copia: ${JSON.stringify(annotations)}`,
+      );
+      assert(temps().length === 0, `temporales: ${temps()}`);
+      const recent = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('recent_files'));
+      assert(basename(recent[0]?.key ?? '') === 'a-copia.pdf', `recientes: ${JSON.stringify(recent[0])}`);
+      return { original_unchanged: true };
+    });
+
+    await check('bloqueado', 'CA12', async () => {
+      const b = copy(join(FIXTURES, 'texto.pdf'), 'b.pdf');
+      await openFile(b);
+      await mark(1, KNOWN_LINE, 'h');
+      const before = sha(b);
+      const holder = await holdOpen(b);
+      try {
+        await page.keyboard.press('Control+S');
+        await alert(TEXT.locked).waitFor({ timeout: 15_000 });
+        await settled();
+        assert(await dirty(), 'se perdieron los cambios');
+      } finally {
+        killTree(holder.pid);
+        await waitExit(holder, 5000);
+      }
+      // Mientras la otra app lo tiene abierto no se puede leer: el hash, en cuanto lo suelta.
+      failure('bloqueado', 'CA12', b, before);
+      await saveNow();
+      assert(JSON.stringify(await onDisk(b)) === '[["Highlight"]]', 'al soltarlo no se guardó');
+      return failures.at(-1);
+    });
+
+    await check('solo-lectura', 'CA12', async () => {
+      const c = copy(join(FIXTURES, 'texto.pdf'), 'c.pdf');
+      await openFile(c);
+      await mark(1, KNOWN_LINE, 'h');
+      const before = sha(c);
+      chmodSync(c, 0o444);
+      try {
+        await page.keyboard.press('Control+S');
+        await alert(TEXT.readOnly).waitFor({ timeout: 15_000 });
+        await settled();
+        assert(await dirty(), 'se perdieron los cambios');
+        failure('solo-lectura', 'CA12', c, before);
+      } finally {
+        chmodSync(c, 0o666);
+      }
+      return failures.at(-1);
+    });
+
+    await check('cambiado-fuera', 'CA12, CA13', async () => {
+      const d = copy(join(FIXTURES, 'texto.pdf'), 'd.pdf');
+      await openFile(d);
+      await mark(1, KNOWN_LINE, 'h');
+      await sleep(50);
+      appendFileSync(d, '\n% cambiado fuera\n');
+      const before = sha(d);
+      await page.keyboard.press('Control+S');
+      const notice = alert(TEXT.changed);
+      await notice.waitFor({ timeout: 15_000 });
+      await settled();
+      assert(await dirty(), 'se perdieron los cambios');
+      const entry = failure('cambiado-fuera', 'CA12, CA13', d, before);
+      // Su acción, «Guardar como…», guarda en otro fichero.
+      const target = join(work, 'd-copia.pdf');
+      await notice.locator('.notice-action').click();
+      await answerSaveDialog(app, target);
+      await until(
+        async () => (await activeName()) === 'd-copia.pdf',
+        15_000,
+        'la pestaña no pasó a la copia',
+      );
+      assert(sha(d) === before, 'd.pdf cambió con Guardar como');
+      assert(JSON.stringify(await onDisk(target)) === '[["Highlight"]]', 'la copia no tiene el resaltado');
+      return entry;
+    });
+
+    await check('contrasena', 'CA14', async () => {
+      const e = copy(join(FIXTURES, 'contrasena.pdf'), 'e.pdf');
+      const original = readFileSync(e);
+      await openFile(e, FIXTURE_PASSWORD);
+      await mark(1, PROTECTED_LINE, 'h');
+      await saveNow();
+      const saved = readFileSync(e);
+      assert(startsWith(saved, original), 'no empieza por el original');
+      const withoutPassword = await page.evaluate(async (bytes) => {
+        try {
+          const doc = await window.__harness.engine.open(new Uint8Array(bytes));
+          await window.__harness.engine.close(doc.id);
+          return 'abrió';
+        } catch (error) {
+          return error?.code ?? String(error);
+        }
+      }, Array.from(saved));
+      assert(withoutPassword === 'password', `sin contraseña: ${withoutPassword}`);
+      const annotations = await onDisk(e, [0], FIXTURE_PASSWORD);
+      assert(
+        JSON.stringify(annotations) === '[["Highlight"]]',
+        `con contraseña: ${JSON.stringify(annotations)}`,
+      );
+      // Si el cifrado no se puede conservar, no se escribe.
+      await mark(1, 'Página 1 de 2', 'u');
+      const before = sha(e);
+      await page.evaluate(() => window.__harness.breakEncryption());
+      await page.keyboard.press('Control+S');
+      await alert(TEXT.encryption).waitFor({ timeout: 15_000 });
+      await settled();
+      assert(await dirty(), 'se perdieron los cambios');
+      const entry = failure('cifrado-no-conservable', 'CA14', e, before);
+      return { saved: saved.length, without_password: withoutPassword, failure: entry };
+    });
+
+    await check('mil-paginas', 'CA10', async () => {
+      if (!existsSync(THOUSAND)) return { skipped: 'sin corpus' };
+      const m = copy(THOUSAND, 'mil.pdf');
+      const original = readFileSync(m);
+      await openFile(m);
+      for (let k = 1; k <= 20; k++) {
+        await page
+          .locator('.viewer')
+          .evaluate((v, f) => (v.scrollTop = (v.scrollHeight - v.clientHeight) * f), k / 20);
+        await sleep(150);
+      }
+      const last = await page.evaluate(
+        () => window.__harness.tabs().find((t) => t.name === 'mil.pdf').page + 1,
+      );
+      await painted(last);
+      await page.keyboard.press('Control+F');
+      await page.keyboard.type('caballero');
+      await page.keyboard.press('Enter');
+      await until(
+        async () => (await page.evaluate(() => window.__harness.search()))?.done,
+        60_000,
+        'búsqueda',
+      );
+      const found = (await page.evaluate(() => window.__harness.search())).count;
+      await page.keyboard.press('Escape');
+      // Un resaltado en la página que se ve tras la búsqueda (la del primer resultado).
+      const current = await page.evaluate(
+        () => window.__harness.tabs().find((t) => t.name === 'mil.pdf').page + 1,
+      );
+      await painted(current);
+      await page.locator('.viewer').focus();
+      await page
+        .locator(`[data-text-layer="${current}"] > span`)
+        .first()
+        .evaluate((span) => {
+          document.getSelection().selectAllChildren(span);
+        });
+      await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 5000 });
+      await page.keyboard.press('h');
+      await settled();
+      await saveNow();
+      const saved = readFileSync(m);
+      assert(startsWith(saved, original), 'no empieza por el original');
+      const annex = saved.length - original.length;
+      figures.anexo_mil_paginas = {
+        original: original.length,
+        saved: saved.length,
+        annex,
+        found,
+        last,
+        current,
+      };
+      assert(annex < 64 * 1024, `anexo de ${annex} B`);
+      assert(temps().length === 0, `temporales: ${temps()}`);
+      return figures.anexo_mil_paginas;
+    });
+
+    await check('caida-con-cambios', 'CA17', async () => {
+      const [f, g, h] = ['f.pdf', 'g.pdf', 'h.pdf'].map((n) =>
+        copy(join(FIXTURES, n === 'h.pdf' ? 'varias-paginas.pdf' : 'texto.pdf'), n),
+      );
+      await openFile(f);
+      await mark(1, KNOWN_LINE, 'h');
+      await openFile(g);
+      await mark(1, LINE(3), 'u');
+      await openFile(h);
+      const busy = await page.evaluate(() => window.__harness.docId());
+      await page.evaluate((id) => window.__harness.killWorker(id, 300), busy);
+      const after = await until(
+        async () => {
+          const list = await page.evaluate(() => window.__harness.tabs());
+          const of = (n) => list.find((t) => t.name === n)?.status;
+          return of('f.pdf') === 'open' && of('g.pdf') === 'open' && of('h.pdf') === 'failed' && list;
+        },
+        20_000,
+        'f y g no se reabrieron',
+      );
+      const state = {};
+      for (const [name, kind] of [
+        ['f.pdf', 'Highlight'],
+        ['g.pdf', 'Underline'],
+      ]) {
+        await tab(name).click();
+        await until(async () => (await activeName()) === name, 5000, name);
+        await settled();
+        assert(await dirty(), `${name} sin el indicador`);
+        const list = await page.evaluate(() => window.__harness.annotations()?.entries.map((e) => e.subtype));
+        await until(
+          async () =>
+            JSON.stringify(
+              await page.evaluate(() => window.__harness.annotations()?.entries.map((e) => e.subtype)),
+            ) === JSON.stringify([kind]),
+          10_000,
+          `${name}: ${JSON.stringify(list)}`,
+        );
+        state[name] = { history: await history() };
+      }
+      // f se guarda: el fichero tiene el resaltado reaplicado. g se queda con cambios para el cierre.
+      await tab('f.pdf').click();
+      await until(async () => (await activeName()) === 'f.pdf', 5000, 'f.pdf');
+      await saveNow();
+      assert(JSON.stringify(await onDisk(f)) === '[["Highlight"]]', 'f.pdf no se guardó con el resaltado');
+      return { tabs: after.map((t) => [t.name, t.status]), state };
+    });
+
+    await check('cerrar-con-cambios', 'CA15', async () => {
+      // Con cambios, en el orden de las pestañas: c.pdf (solo lectura), e.pdf (no pudo conservar el
+      // cifrado) y g.pdf (tras la caída). Cerrar la ventana pregunta por cada una: No guardar, No
+      // guardar y Guardar.
+      const pending = await page.evaluate(() => window.__harness.tabs().map((t) => t.name));
+      const c = join(work, 'c.pdf');
+      const e = join(work, 'e.pdf');
+      const g = join(work, 'g.pdf');
+      const before = { c: sha(c), e: sha(e), g: sha(g) };
+      const closeWindow = () =>
+        powershell(`(Get-Process -Id ${app.pid}).CloseMainWindow() | Out-Null`).on('error', () => {});
+      const dialog = page.getByRole('alertdialog');
+      closeWindow();
+      await dialog.waitFor({ timeout: 15_000 });
+      const first = (await dialog.innerText()).split('\n')[0];
+      assert(/c\.pdf/.test(first), `primera pregunta: ${first}`);
+      await dialog.getByRole('button', { name: TEXT.cancel }).click();
+      await dialog.waitFor({ state: 'detached', timeout: 5000 });
+      // Pasado el plazo de gracia de Rust (1,5 s), la app sigue viva y responde.
+      await sleep(3000);
+      assert(app.exitCode === null, 'la app salió tras Cancelar');
+      assert(
+        (await page.evaluate(() => window.__harness.tabs().length)) === pending.length,
+        'faltan pestañas',
+      );
+      closeWindow();
+      const asked = [];
+      for (const answer of [TEXT.discard, TEXT.discard, TEXT.save]) {
+        await dialog.waitFor({ timeout: 15_000 });
+        asked.push((await dialog.innerText()).split('\n')[0]);
+        await dialog.getByRole('button', { name: answer }).click();
+        if (asked.length < 3)
+          await until(
+            async () => !(await dialog.innerText({ timeout: 1000 }).catch(() => '')).includes(asked.at(-1)),
+            15_000,
+            'siguiente pregunta',
+          );
+      }
+      await disconnect();
+      assert(await waitExit(app, 20_000), 'la app no salió tras contestar');
+      assert(sha(c) === before.c, 'c.pdf cambió con No guardar');
+      assert(sha(g) !== before.g, 'g.pdf no se guardó con Guardar');
+      assert(sha(e) === before.e, 'e.pdf cambió con No guardar');
+      return { first, asked, g_saved: true };
+    });
+    // g.pdf, guardado al cerrar: lo comprueba una sesión aparte (abajo), con el motor.
+    const g = join(work, 'g.pdf');
+    await sleep(1000);
+
+    // --- Sesiones con el gancho de pausa: se matan en mitad del guardado ---
+    // La instancia única mandaría los ficheros a la app de antes si siguiera abierta.
+    if (app.exitCode === null) {
+      await disconnect();
+      const pids = processTree(app.pid).map((x) => x.ProcessId);
+      killTree(app.pid);
+      await waitForExit(pids, 15_000);
+    }
+    const pauseData = join(work, 'datos-pausa');
+    mkdirSync(pauseData);
+    const p = copy(join(FIXTURES, 'texto.pdf'), 'p.pdf');
+    const original = readFileSync(p);
+    const pausedSession = async (step, files = [p]) => {
+      const paused = await launch({
+        args: files,
+        dataDir: pauseData,
+        env: step ? { PDEFINITIVE_SAVE_PAUSE: step } : {},
+      });
+      apps.push(paused);
+      const s = await connect(paused);
+      browser = s.browser;
+      await s.page.locator('[data-page="1"][data-state="painted"]').waitFor({ timeout: 30_000 });
+      return { paused, page: s.page };
+    };
+    /** Marca con el ratón en una sesión sin `?harness`. */
+    const markIn = async (pg, text, key) => {
+      const run = pg.locator('[data-text-layer="1"] > span').filter({ hasText: text });
+      const box = await run.boundingBox();
+      await pg.mouse.move(box.x + 1, box.y + box.height / 2);
+      await pg.mouse.down();
+      await pg.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 8 });
+      await pg.mouse.up();
+      await pg.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 5000 });
+      await pg.keyboard.press(key);
+      await pg.locator('.unsaved').first().waitFor({ timeout: 5000 });
+    };
+    const kill = async (paused) => {
+      await disconnect();
+      const pids = processTree(paused.pid).map((x) => x.ProcessId);
+      killTree(paused.pid);
+      await waitForExit(pids, 15_000);
+    };
+
+    await check('caida-con-temporal', 'CA12', async () => {
+      const before = sha(p);
+      const { paused, page: pg } = await pausedSession('after-temp');
+      await markIn(pg, KNOWN_LINE, 'h');
+      await pg.keyboard.press('Control+S');
+      const left = await until(() => temps().length > 0 && temps(), 15_000, 'no apareció el temporal');
+      await sleep(300);
+      await kill(paused);
+      const entry = {
+        name: 'caida-con-temporal',
+        criteria: 'CA12',
+        file: 'p.pdf',
+        before,
+        after: sha(p),
+        temps: temps(),
+      };
+      failures.push(entry);
+      assert(entry.after === before, 'el destino cambió');
+      return { ...entry, seen: left };
+    });
+
+    await check('arranque-limpia', 'CA12', async () => {
+      const leftBefore = temps();
+      assert(leftBefore.length > 0, 'no quedó temporal que limpiar');
+      const { paused, page: pg } = await pausedSession('after-rename');
+      await until(() => temps().length === 0, 15_000, `el temporal sigue: ${temps()}`);
+      // Sigue en esta sesión: se guarda y se mata justo tras renombrar.
+      const before = sha(p);
+      await markIn(pg, KNOWN_LINE, 'h');
+      await pg.keyboard.press('Control+S');
+      await until(() => sha(p) !== before, 15_000, 'el destino no cambió');
+      await sleep(300);
+      await kill(paused);
+      return { removed: leftBefore };
+    });
+
+    await check('caida-tras-renombrar', 'CA12', async () => {
+      const saved = readFileSync(p);
+      assert(startsWith(saved, original), 'el destino no empieza por el original');
+      assert(saved.toString('latin1').trimEnd().endsWith('%%EOF'), 'el destino no termina en %%EOF');
+      assert(temps().length === 0, `temporales: ${temps()}`);
+      const entry = {
+        name: 'caida-tras-renombrar',
+        criteria: 'CA12',
+        file: 'p.pdf',
+        before: sha(join(FIXTURES, 'texto.pdf')),
+        after: sha(p),
+        temps: temps(),
+      };
+      failures.push(entry);
+      return entry;
+    });
+
+    await check('reabrir-tras-caida', 'CA12, CA15', async () => {
+      const { paused, page: pg } = await pausedSession(null, [p, g]);
+      await pg.goto(`${new URL(pg.url()).origin}/?harness`, { timeout: 30_000 });
+      await pg.waitForFunction(() => !!window.__harness && window.__harness.tabs().length > 0, null, {
+        timeout: 30_000,
+      });
+      const read = (path) =>
+        pg.evaluate(
+          async (bytes) => {
+            const { engine } = window.__harness;
+            const doc = await engine.open(new Uint8Array(bytes));
+            try {
+              return (await engine.annotations(doc.id, 0)).map((x) => x.subtype);
+            } finally {
+              await engine.close(doc.id);
+            }
+          },
+          Array.from(readFileSync(path)),
+        );
+      const pAnnotations = await read(p);
+      const gAnnotations = await read(g);
+      assert(JSON.stringify(pAnnotations) === '["Highlight"]', `p.pdf: ${JSON.stringify(pAnnotations)}`);
+      assert(
+        JSON.stringify(gAnnotations) === '["Underline"]',
+        `g.pdf (guardado al cerrar): ${JSON.stringify(gAnnotations)}`,
+      );
+      await kill(paused);
+      return { p: pAnnotations, g: gAnnotations };
+    });
+  } finally {
+    await disconnect();
+    for (const app of apps) {
+      killTree(app.pid);
+      await waitExit(app, 3000);
+    }
+    await sleep(1000);
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+if (process.platform !== 'win32') throw new Error('desktop-save-checks solo funciona en Windows (WebView2)');
+const t0 = Date.now();
+const before = appProcesses();
+if (before.length) {
+  // La instancia única mandaría los ficheros a esa app, y las comprobaciones no valdrían.
+  results.push({
+    name: 'previo',
+    ok: false,
+    error: `ya hay ${before.length} pdefinitive.exe abiertos: ciérralos`,
+  });
+} else {
+  await checks();
+}
+const leftover = appProcesses().map((x) => x.ProcessId);
+const summary = {
+  date: new Date().toISOString(),
+  seconds: Math.round((Date.now() - t0) / 1000),
+  checks: results,
+  failures,
+  figures,
+  leftover_processes: leftover,
+};
+mkdirSync(dirname(output), { recursive: true });
+writeFileSync(output, JSON.stringify(summary, null, 2));
+for (const r of results) {
+  console.log(
+    `${r.ok ? 'OK   ' : 'FALLO'} ${r.name.padEnd(22)} ${(r.criteria ?? '').padEnd(10)} ${r.s ?? 0} s${r.ok ? '' : `  ${r.error}`}`,
+  );
+}
+console.log(`Procesos de la app que quedan: ${leftover.length}. Detalle: ${output}`);
+process.exitCode = results.every((r) => r.ok) && leftover.length === 0 ? 0 : 1;
