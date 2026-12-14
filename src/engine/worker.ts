@@ -100,10 +100,6 @@ async function execute(c: Core, p: OpRequest): Promise<[unknown, Transferable[]]
       const a = p.args as Operations['locate'][0];
       return [c.locate(a.id, a.dest), []];
     }
-    case 'createHighlight': {
-      const a = p.args as Operations['createHighlight'][0];
-      return [c.createHighlight(a.id, a.page, a.rects, a.color), []];
-    }
     case 'annotations': {
       const a = p.args as Operations['annotations'][0];
       return [c.annotations(a.id, a.page), []];
@@ -124,10 +120,14 @@ async function execute(c: Core, p: OpRequest): Promise<[unknown, Transferable[]]
       const a = p.args as Operations['setAnnotationHidden'][0];
       return [c.setAnnotationHidden(a.id, a.page, a.key, a.hidden), []];
     }
-    case 'save': {
-      const a = p.args as Operations['save'][0];
-      const bytes = c.save(a.id, a.incremental);
+    case 'saveChanges': {
+      const a = p.args as Operations['saveChanges'][0];
+      const bytes = c.saveChanges(a.id, a.changes, { breakEncryption: a.breakEncryption === true });
       return [bytes.buffer, [bytes.buffer]];
+    }
+    case 'markSaved': {
+      const a = p.args as Operations['markSaved'][0];
+      return [c.markSaved(a.id, new Uint8Array(a.data)), []];
     }
     case 'close':
       return [c.close((p.args as Operations['close'][0]).id), []];

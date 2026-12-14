@@ -119,8 +119,7 @@ export interface Saved {
 export async function savedBytes(page: Page): Promise<Uint8Array> {
   const bytes = await page.evaluate(async () => {
     const h = (window as unknown as HarnessWindow).__harness;
-    await h.settled();
-    return Array.from(await h.engine.save(h.docId()!, { incremental: true }));
+    return Array.from(await h.engine.saveChanges(h.docId()!, await h.changes()));
   });
   return new Uint8Array(bytes);
 }

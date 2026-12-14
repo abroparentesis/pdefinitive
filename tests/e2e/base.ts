@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { test as base, expect, type Locator, type Page } from '@playwright/test';
-import type { Engine } from '../../src/engine/engine';
+import type { Engine, SaveChange } from '../../src/engine/engine';
 import type { Action } from '../../src/ui/shortcuts';
 import { linkRect } from '../../tools/generate-fixtures.mjs';
 
@@ -257,6 +257,8 @@ export interface HarnessWindow {
     /** Espera a que terminen los cambios ya pedidos a la pestaña. */
     settled: () => Promise<void>;
     dirty: () => boolean;
+    /** Los cambios netos de la pestaña activa, como los aplica el motor al guardar (D-02). */
+    changes: () => Promise<SaveChange[]>;
     killWorker: (docId: number, afterMs?: number) => Promise<void>;
   };
 }

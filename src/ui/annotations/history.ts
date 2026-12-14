@@ -3,7 +3,16 @@
  * sin DOM ni motor: los pasos que deshace y rehace Ctrl+Z, sus cambios netos (para guardar y para la
  * caída del Worker) y la vista Anotaciones sobre el fichero tal como está guardado.
  */
-import type { AnnotationEntry, AnnotationKey, EditableSubtype, Rect, Rgb } from '../../engine/engine';
+import type {
+  AnnotationEdit,
+  AnnotationEntry,
+  AnnotationKey,
+  EditableSubtype,
+  NewAnnotation,
+  Rect,
+  Rgb,
+  SaveChange,
+} from '../../engine/engine';
 
 /** Una marca o una nota suelta creada en la sesión: lo que hace falta para crearla otra vez igual y
  *  para listarla. */
@@ -157,6 +166,33 @@ export function netChanges(steps: readonly Step[]): NetChange[] {
     nets.push(net);
   }
   return nets;
+}
+
+/** Lo que hay que crear para tener otra vez una marca o una nota de la sesión: con los cuadriláteros
+ *  (o el rectángulo, una nota suelta) que dio la vista, no con la selección ni el clic. */
+export function annotationOf(mark: Created): NewAnnotation {
+  const contents = mark.contents;
+  return mark.subtype === 'Text'
+    ? { subtype: 'Text', name: mark.name, rect: mark.quads[0], contents }
+    : { subtype: mark.subtype, name: mark.name, color: mark.color, quads: mark.quads, contents };
+}
+
+/** Los cambios netos como los aplica el motor al guardar (D-02). */
+export function saveChangesOf(nets: readonly NetChange[]): SaveChange[] {
+  return nets.map((net): SaveChange => {
+    switch (net.kind) {
+      case 'create':
+        return { kind: 'create', page: net.mark.page, annotation: annotationOf(net.mark) };
+      case 'edit': {
+        const edit: AnnotationEdit = {};
+        if (net.color) edit.color = net.color;
+        if (net.contents !== undefined) edit.contents = net.contents;
+        return { kind: 'edit', page: net.page, key: net.key, edit };
+      }
+      case 'delete':
+        return { kind: 'delete', page: net.page, key: net.key };
+    }
+  });
 }
 
 /** Texto de una entrada: en una línea y con los 200 primeros caracteres, como los que da el motor. */

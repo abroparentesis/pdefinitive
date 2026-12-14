@@ -132,7 +132,7 @@ const NORMAL_SPEED_PX_S = 1200; // desplazamiento a velocidad normal, en px CSS 
 const NORMAL_SCROLL_S = 10;
 // Lo mismo que el CA3 de la web (tests/e2e/annotate.spec.ts): espacio de usuario PDF de la página 1.
 const RECT = { left: 72, bottom: 715, right: 330, top: 770 };
-const YELLOW = { r: 255, g: 220, b: 0, opacity: 0.5 };
+const YELLOW = { r: 255, g: 220, b: 0 };
 // CA5: lo único que puede pedir la app. Tauri sirve la interfaz en tauri.localhost y el IPC va por
 // ipc.localhost; data: y blob: no salen del proceso.
 const LOCAL_ORIGIN = /^(data:|blob:|about:)|^https?:\/\/(tauri|ipc)\.localhost(\/|:|$)/;
@@ -746,8 +746,9 @@ async function writePhase() {
     result.save = await evaluate(`(async () => {
       const { engine, platform, docId } = window.__harness;
       const id = docId();
-      await engine.createHighlight(id, 0, [${JSON.stringify(RECT)}], ${JSON.stringify(YELLOW)});
-      const bytes = await engine.save(id, { incremental: true });
+      // D-02: el resaltado, aplicado a los bytes guardados en un documento aparte.
+      const highlight = { subtype: 'Highlight', name: 'pdefinitive-medida', color: ${JSON.stringify(YELLOW)}, quads: [${JSON.stringify(RECT)}] };
+      const bytes = await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]);
       return { ok: await platform.saveAs(bytes, 'copy á.pdf'), bytes: bytes.length };
     })()`);
     await cdp.send('Fetch.disable', {}, pageSession);

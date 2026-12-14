@@ -59,14 +59,6 @@ export interface Rect {
   top: number;
 }
 
-/** Color RGB 0–255 y opacidad 0–1. */
-export interface Color {
-  r: number;
-  g: number;
-  b: number;
-  opacity: number;
-}
-
 export interface OpenDocument {
   id: DocumentId;
   pageCount: number;
@@ -157,6 +149,17 @@ export interface NewNote {
 
 export type NewAnnotation = NewMark | NewNote;
 
+/**
+ * Un cambio neto que se aplica al guardar (D-02; tasks.md, «Lista de cambios, deshacer y D-02»), en
+ * un documento aparte abierto con los bytes guardados: crear (con los cuadriláteros o el rectángulo
+ * que dio la vista), editar y borrar de verdad, con su `Popup`. Lo que se edita o se borra es siempre
+ * una anotación de esos bytes: lo creado y editado en la sesión llega como crear con lo último.
+ */
+export type SaveChange =
+  | { kind: 'create'; page: number; annotation: NewAnnotation }
+  | { kind: 'edit'; page: number; key: AnnotationKey; edit: AnnotationEdit }
+  | { kind: 'delete'; page: number; key: AnnotationKey };
+
 /** Lo que cambia de una anotación: el color (solo las marcas) y el texto de su nota. */
 export interface AnnotationEdit {
   color?: Rgb;
@@ -236,6 +239,7 @@ export type ErrorCode =
   | 'operation' // PDFium rechazó la operación
   | 'cancelled' // la petición quedó obsoleta
   | 'not_a_pdf' // D-04: los bytes que se iban a guardar no abren como PDF
+  | 'encryption' // D-02: lo guardado no conserva el cifrado del original; no se escribe (CA14)
   | 'engine_crashed' // el Worker murió; se reinicia solo
   | 'unknown';
 
@@ -283,7 +287,6 @@ export interface Operations {
   // Solo para el gancho de pruebas (CA21): ocupa el Worker un rato con ese documento y lo hace caer
   // por el mismo camino que un fallo de PDFium.
   crash: [{ id: DocumentId; afterMs: number }, void];
-  createHighlight: [{ id: DocumentId; page: number; rects: Rect[]; color: Color }, void];
   annotations: [{ id: DocumentId; page: number }, Annotation[]];
   // Spec 002 (tasks.md, «Anotaciones en el motor»): crear, editar y ocultar en el documento de la
   // vista, que nunca borra (borrar oculta) y nunca se guarda.
@@ -299,7 +302,11 @@ export interface Operations {
   outline: [{ id: DocumentId }, OutlineItem[]];
   links: [{ id: DocumentId; page: number }, PageLink[]];
   locate: [{ id: DocumentId; dest: Destination }, Place];
-  save: [{ id: DocumentId; incremental: boolean }, ArrayBuffer];
+  // D-02: los bytes guardados con los cambios netos, en un anexo incremental, ya comprobados (abren,
+  // y conservan el cifrado). `breakEncryption`, solo para el gancho de pruebas (CA14).
+  saveChanges: [{ id: DocumentId; changes: SaveChange[]; breakEncryption?: boolean }, ArrayBuffer];
+  // Cuando la plataforma confirma la escritura: el documento pasa a esos bytes.
+  markSaved: [{ id: DocumentId; data: ArrayBuffer }, void];
   close: [{ id: DocumentId }, void];
 }
 

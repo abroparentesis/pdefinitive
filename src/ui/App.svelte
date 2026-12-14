@@ -901,6 +901,13 @@
           },
           settled: () => active?.annotations.settled() ?? Promise.resolve(),
           dirty: () => active?.annotations.dirty ?? false,
+          // Los cambios netos de la pestaña activa como los aplica el motor al guardar (D-02).
+          changes: async () => {
+            const a = active?.annotations;
+            if (!a) return [];
+            await a.settled();
+            return a.saveChanges();
+          },
           // CA21: una petición lenta sobre ese documento y la caída del Worker por el camino de una real.
           killWorker: (docId: DocumentId, afterMs = 300) =>
             engine.crashForTest(docId, afterMs).catch(() => {}),

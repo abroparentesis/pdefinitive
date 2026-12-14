@@ -9,7 +9,6 @@ import {
   type AnnotationEdit,
   type AnnotationKey,
   type Clip,
-  type Color,
   type Destination,
   type DocumentId,
   type NewAnnotation,
@@ -22,6 +21,7 @@ import {
   type Rect,
   type RenderedPage,
   type Rotation,
+  type SaveChange,
   type SearchMatch,
   type SerializedError,
   type Size,
@@ -283,10 +283,6 @@ export class Engine {
     this.worker.postMessage({ type: 'rest', resting });
   }
 
-  createHighlight(id: DocumentId, page: number, rects: Rect[], color: Color): Promise<void> {
-    return this.call('createHighlight', { id, page, rects, color });
-  }
-
   annotations(id: DocumentId, page: number, signal?: AbortSignal): Promise<Annotation[]> {
     return this.call('annotations', { id, page }, { signal });
   }
@@ -316,8 +312,20 @@ export class Engine {
     return this.call('setAnnotationHidden', { id, page, key, hidden });
   }
 
-  async save(id: DocumentId, { incremental }: { incremental: boolean }): Promise<Uint8Array<ArrayBuffer>> {
-    return new Uint8Array(await this.call('save', { id, incremental }));
+  /** D-02: los bytes del fichero con los cambios netos, en un anexo incremental, comprobados (abren y
+   *  conservan el cifrado: si no, `encryption`). `breakEncryption`, solo para el gancho de pruebas. */
+  async saveChanges(
+    id: DocumentId,
+    changes: SaveChange[],
+    test: { breakEncryption?: boolean } = {},
+  ): Promise<Uint8Array<ArrayBuffer>> {
+    return new Uint8Array(await this.call('saveChanges', { id, changes, ...test }));
+  }
+
+  /** Cuando la plataforma confirma la escritura: el documento pasa a esos bytes. Se lleva una copia. */
+  markSaved(id: DocumentId, data: Uint8Array): Promise<void> {
+    const copy = data.slice().buffer;
+    return this.call('markSaved', { id, data: copy }, { transfer: [copy] });
   }
 
   close(id: DocumentId): Promise<void> {

@@ -20,13 +20,18 @@ test('CA3: Highlight on page 1, incremental save to a copy and reopening', async
     await openPdf(page, original);
     await waitPainted(page, 1);
 
-    // API del motor sobre la app que corre (todavía sin herramienta en la interfaz).
+    // API del motor sobre la app que corre: el resaltado, aplicado a los bytes guardados (D-02).
     const saved = await page.evaluate(
       async ({ rect }) => {
         const { engine, docId } = (window as unknown as Harness).__harness;
         const id = docId()!;
-        await engine.createHighlight(id, 0, [rect], { r: 255, g: 220, b: 0, opacity: 0.5 });
-        return Array.from(await engine.save(id, { incremental: true }));
+        const highlight = {
+          subtype: 'Highlight' as const,
+          name: 'pdefinitive-h0',
+          color: { r: 255, g: 220, b: 0 },
+          quads: [rect],
+        };
+        return Array.from(await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]));
       },
       { rect: RECT },
     );

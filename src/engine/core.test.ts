@@ -11,11 +11,14 @@ import {
   INDEX_XYZ_TOP,
   KNOWN_LINE,
   TEXT_COUNTS,
+  SIGNED,
   TEXT_LINES,
   linkRect,
 } from '../../tools/generate-fixtures.mjs';
+import { appendRevision, verifySignatures } from '../../tools/verify-signature.mjs';
+import { netChanges, saveChangesOf, type Created, type Step } from '../ui/annotations/history';
 import { Core, subtypeName, type RgbaBitmap } from './core';
-import { EngineError, type OutlineItem } from './protocol';
+import { EngineError, type NewAnnotation, type OutlineItem, type SaveChange } from './protocol';
 
 const ROOT = join(import.meta.dirname, '..', '..');
 const readFixture = (name: string) => new Uint8Array(readFileSync(join(ROOT, 'fixtures', name)));
@@ -144,17 +147,21 @@ describe('engine core', () => {
     expect(codeOf(() => core.pageSizes(id))).toBe('document');
   });
 
-  test('Highlight + incremental save: original intact and annotation readable by PDFium and pdf.js', async () => {
+  test('Highlight saved from a separate document (D-02): original intact, small annex, readable by PDFium and pdf.js', async () => {
     const original = readFixture('varias-paginas.pdf');
-    const { id } = core.open(original);
+    const { id, pageCount } = core.open(original);
+    // CA10 con el fixture: todas las páginas pintadas y una búsqueda en el documento de la vista.
+    for (let page = 0; page < pageCount; page++) core.render(id, page, 0.25);
+    expect(core.search(id, 'página', 0, pageCount).length).toBeGreaterThan(0);
     const rect = { left: 72, bottom: 715, right: 330, top: 770 };
-    core.createHighlight(id, 0, [rect], { r: 255, g: 220, b: 0, opacity: 0.5 });
-    const saved = core.save(id, true);
+    const mark = { subtype: 'Highlight', name: 'pdefinitive-h0', color: { r: 255, g: 220, b: 0 } } as const;
+    const saved = core.saveChanges(id, [{ kind: 'create', page: 0, annotation: { ...mark, quads: [rect] } }]);
     core.close(id);
 
-    // Incremental: los bytes originales, intactos, al principio.
+    // Incremental: los bytes originales, intactos, al principio; el anexo, de menos de 16 KB (CA10).
     expect(saved.length).toBeGreaterThan(original.length);
     expect(Buffer.from(saved.subarray(0, original.length)).equals(Buffer.from(original))).toBe(true);
+    expect(saved.length - original.length).toBeLessThan(16 * 1024);
     const appended = new TextDecoder('latin1').decode(saved.subarray(original.length));
     expect(appended).toContain('/Highlight');
     expect(appended).toContain('/QuadPoints');
@@ -582,7 +589,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     );
     for (const c of created) expect(c.quads).toHaveLength(1);
     expect(new Set(created.map((c) => c.key)).size).toBe(3);
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
 
     const box = await knownLineBox();
@@ -623,7 +630,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
         color: rgb(hex),
         chars: { start: known.start, count: known.count },
       });
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
     const annots = await readWithPdfjs(saved, 1);
     expect(annots.map((a) => [...a.color])).toEqual(Object.values(MARK).map(bytesOf));
@@ -669,7 +676,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     core.updateAnnotation(id, 0, key, { color: rgb(MARK.blue) });
     expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.blue));
     expect(core.annotations(id, 0).find((a) => a.key === key)!.color).toEqual(rgb(MARK.blue));
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
     const [annot] = await readWithPdfjs(saved, 1);
     expect([...annot.color]).toEqual(bytesOf(MARK.blue));
@@ -796,7 +803,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     expect(core.annotations(id, 0).map((a) => [a.key, a.subtype, a.contents])).toEqual([
       [key, 'Highlight', NOTE],
     ]);
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
     const [highlight, popup, ...rest] = await readWithPdfjs(saved, 1);
     expect(rest).toEqual([]);
@@ -826,7 +833,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     });
     core.updateAnnotation(id, 0, key, { contents: '' });
     expect(core.annotations(id, 0).map((a) => a.contents)).toEqual(['']);
-    const [annot, ...others] = await visible(core.save(id, true), 1);
+    const [annot, ...others] = await visible(core.snapshot(id), 1);
     expect(others).toEqual([]);
     expect(annot.subtype).toBe('Highlight');
     expect(annot.contentsObj.str).toBe('');
@@ -834,11 +841,11 @@ describe('marks in the engine (spec 002, T-04)', () => {
     expect([...annot.color]).toEqual(bytesOf(MARK.green));
     // Con nota otra vez, borrar el resaltado (ocultarlo) oculta también su Popup, y mostrarlo lo trae.
     core.updateAnnotation(id, 0, key, { contents: 'Otra' });
-    expect((await visible(core.save(id, true), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
+    expect((await visible(core.snapshot(id), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
     core.setAnnotationHidden(id, 0, key, true);
-    expect(await visible(core.save(id, true), 1)).toEqual([]);
+    expect(await visible(core.snapshot(id), 1)).toEqual([]);
     core.setAnnotationHidden(id, 0, key, false);
-    expect((await visible(core.save(id, true), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
+    expect((await visible(core.snapshot(id), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
     core.close(id);
   });
 
@@ -872,7 +879,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     const again = core.createAnnotation(id, 0, { subtype: 'Text', name: newName(), rect: quads[0] });
     expect(again.quads).toEqual(quads);
     core.setAnnotationHidden(id, 0, again.key, true);
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
 
     const [text, popup, ...rest] = await visible(saved, 1);
@@ -911,13 +918,13 @@ describe('marks in the engine (spec 002, T-04)', () => {
       at: { x: x / PAGE.width, y: 1 - y / PAGE.height },
       contents: 'Suelta',
     });
-    const before = core.save(id, true);
+    const before = core.snapshot(id);
     core.updateAnnotation(id, 0, mark.key, { contents: 'Segunda' });
     core.updateAnnotation(id, 0, note.key, { contents: 'Suelta, editada' });
     expect(core.annotations(id, 0).map((a) => a.contents)).toEqual(['Segunda', 'Suelta, editada']);
     expect(pixelAt(id, x + 3, y - 12)).toEqual(bytesOf(MARK.yellow));
     expect(pixelAt(id, mark.quads[0].left + 2, mark.quads[0].bottom + 1)).toEqual(bytesOf(MARK.pink));
-    const after = core.save(id, true);
+    const after = core.snapshot(id);
     core.close(id);
     const [first, second] = [lastAnnotObject(before, 'Highlight'), lastAnnotObject(after, 'Highlight')];
     expect(first.ap).toBeDefined();
@@ -944,7 +951,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     expect(core.render(id, 1, 1).pixels).toEqual(icon);
     core.updateAnnotation(id, 0, highlight.key!, { contents: 'Nota nueva' });
     expect(codeOf(() => core.updateAnnotation(id, 1, note.key!, { color: rgb(MARK.red) }))).toBe('operation');
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
 
     const [text, textPopup, ...rest] = await readWithPdfjs(saved, 2);
@@ -986,7 +993,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
         JSON.stringify(annotation),
       ).toBe('operation');
     expect(core.annotations(id, 0)).toEqual([]);
-    expect(latin1(core.save(id, true))).not.toMatch(/\/Subtype\s*\/(Popup|Text)\b/);
+    expect(latin1(core.snapshot(id))).not.toMatch(/\/Subtype\s*\/(Popup|Text)\b/);
     const { key } = core.createAnnotation(id, 0, {
       subtype: 'Highlight',
       name: newName(),
@@ -1041,7 +1048,7 @@ describe('annotation list (spec 002, T-05)', () => {
       color: { r: 255, g: 212, b: 0 },
       chars: { start: first.start, count: last.start + last.count - first.start },
     });
-    const saved = core.save(id, true);
+    const saved = core.snapshot(id);
     core.close(id);
     const reopened = core.open(saved);
     const [entry] = core.annotationList(reopened.id, 0, 1);
@@ -1087,5 +1094,352 @@ describe('annotation list (spec 002, T-05)', () => {
     const { id, pageCount } = core.open(readFixture('contrasena.pdf'), FIXTURE_PASSWORD);
     expect(core.annotationList(id, 0, pageCount)).toEqual([]);
     core.close(id);
+  });
+});
+
+describe('saving from a separate document (spec 002, D-02, T-17)', () => {
+  const YELLOW = { r: 255, g: 212, b: 0 };
+  const BLUE = { r: 92, g: 172, b: 255 };
+  const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
+  /** Números de los objetos que escribe un anexo. */
+  const annexObjects = (file: Uint8Array, saved: Uint8Array) =>
+    new Set([...latin1(saved.subarray(file.length)).matchAll(/(\d+) 0 obj\b/g)].map((m) => Number(m[1])));
+  const prefixIntact = (file: Uint8Array, saved: Uint8Array) =>
+    saved.length > file.length && Buffer.from(saved.subarray(0, file.length)).equals(Buffer.from(file));
+
+  async function pdfjsAnnotations(bytes: Uint8Array, pageNumber: number, password?: string) {
+    const task = getDocument({ data: bytes.slice(), password, standardFontDataUrl: PDFJS_FONTS });
+    try {
+      return await (await (await task.promise).getPage(pageNumber)).getAnnotations();
+    } finally {
+      await task.destroy();
+    }
+  }
+
+  /** Una marca sobre una línea de la página, creada en el documento de la vista como lo hace la
+   *  interfaz: la operación da sus cuadriláteros, que son los que se guardan (D-02). */
+  function markOnLine(id: number, page: number, line: string, subtype: Created['subtype'], name: string) {
+    const run = core.textRuns(id, page).find((r) => r.text === line)!;
+    const color = subtype === 'Text' ? YELLOW : BLUE;
+    const annotation = {
+      subtype,
+      name,
+      color,
+      chars: { start: run.start, count: run.count },
+    } as NewAnnotation;
+    const { key, quads } = core.createAnnotation(id, page, annotation);
+    return { key, quads, color };
+  }
+
+  test('an annotation created in the session: pdf.js reads it, without /T, and the view is untouched', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const { quads } = markOnLine(id, 0, KNOWN_LINE, 'Underline', 'pdefinitive-subrayado');
+    const changes: SaveChange[] = [
+      {
+        kind: 'create',
+        page: 0,
+        annotation: {
+          subtype: 'Underline',
+          name: 'pdefinitive-subrayado',
+          color: BLUE,
+          quads,
+          contents: 'Una nota',
+        },
+      },
+      {
+        kind: 'create',
+        page: 1,
+        annotation: {
+          subtype: 'Text',
+          name: 'pdefinitive-suelta',
+          rect: { left: 300, bottom: 600, right: 320, top: 620 },
+          contents: 'Nota suelta',
+        },
+      },
+    ];
+    const saved = core.saveChanges(id, changes);
+    expect(prefixIntact(original, saved)).toBe(true);
+    // El documento de la vista no cambia: en la página 2 no hay nada.
+    expect(core.annotations(id, 1)).toEqual([]);
+    core.close(id);
+
+    const first = await pdfjsAnnotations(saved, 1);
+    expect(first.map((a) => a.subtype)).toEqual(['Underline', 'Popup']);
+    expect(first[0].contentsObj.str).toBe('Una nota');
+    expect(first[0].titleObj.str).toBe('');
+    const second = await pdfjsAnnotations(saved, 2);
+    expect(second.map((a) => a.subtype)).toEqual(['Text', 'Popup']);
+    expect(second[0].contentsObj.str).toBe('Nota suelta');
+    expect(latin1(saved)).not.toMatch(/\/T\s*[(<]/);
+  });
+
+  test.skipIf(!existsSync(THOUSAND_PAGES))(
+    'CA10: the 1,000-page PDF painted and searched entirely; a highlight on its last page adds < 64 KB',
+    () => {
+      const original = new Uint8Array(readFileSync(THOUSAND_PAGES));
+      const { id, pageCount } = core.open(original);
+      for (let page = 0; page < pageCount; page++) core.render(id, page, 0.1);
+      for (let from = 0; from < pageCount; from += 100) core.search(id, 'Quijote', from, from + 100);
+      const last = pageCount - 1;
+      const saved = core.saveChanges(id, [
+        {
+          kind: 'create',
+          page: last,
+          annotation: {
+            subtype: 'Highlight',
+            name: 'pdefinitive-mil',
+            color: YELLOW,
+            quads: [{ left: 72, bottom: 680, right: 300, top: 700 }],
+          },
+        },
+      ]);
+      core.close(id);
+      expect(prefixIntact(original, saved)).toBe(true);
+      expect(saved.length - original.length).toBeLessThan(64 * 1024);
+      const reopened = core.open(saved);
+      expect(core.annotations(reopened.id, last).map((a) => a.subtype)).toEqual(['Highlight']);
+      core.close(reopened.id);
+    },
+  );
+
+  test('CA11: firmado.pdf with a highlight and a note keeps its signature valid; pdf.js reads both', async () => {
+    const original = readFixture('firmado.pdf');
+    const { id } = core.open(original);
+    const line = SIGNED.lines[1][1];
+    const { quads } = markOnLine(id, 0, line, 'Highlight', 'pdefinitive-firma-1');
+    const note = core.createAnnotation(id, 0, {
+      subtype: 'Text',
+      name: 'pdefinitive-firma-2',
+      at: { x: 0.7, y: 0.2 },
+    });
+    const saved = core.saveChanges(id, [
+      {
+        kind: 'create',
+        page: 0,
+        annotation: { subtype: 'Highlight', name: 'pdefinitive-firma-1', color: YELLOW, quads },
+      },
+      {
+        kind: 'create',
+        page: 0,
+        annotation: {
+          subtype: 'Text',
+          name: 'pdefinitive-firma-2',
+          rect: note.quads[0],
+          contents: 'Nota en el firmado',
+        },
+      },
+    ]);
+    core.close(id);
+    expect(prefixIntact(original, saved)).toBe(true);
+    const [signature, ...others] = verifySignatures(saved, {
+      certificate: readFileSync(join(ROOT, 'fixtures', 'firma-prueba.crt.pem')),
+    });
+    expect(others).toEqual([]);
+    expect(signature.problems).toEqual([]);
+    expect(signature.valid).toBe(true);
+    expect(signature.signedRevisionLength).toBe(original.length);
+    expect(signature.appendedBytes).toBe(saved.length - original.length);
+    const subtypes = (await pdfjsAnnotations(saved, 1)).map((a) => a.subtype).sort();
+    expect(subtypes).toEqual(['Highlight', 'Popup', 'Text', 'Widget']);
+  });
+
+  test('CA14: an encrypted PDF is saved encrypted with the same password; otherwise `encryption` and no bytes', async () => {
+    const original = readFixture('contrasena.pdf');
+    const { id } = core.open(original, FIXTURE_PASSWORD);
+    const changes: SaveChange[] = [
+      {
+        kind: 'create',
+        page: 0,
+        annotation: {
+          subtype: 'Highlight',
+          name: 'pdefinitive-cifrado',
+          color: YELLOW,
+          quads: [{ left: 72, bottom: 700, right: 300, top: 720 }],
+        },
+      },
+    ];
+    const saved = core.saveChanges(id, changes);
+    expect(prefixIntact(original, saved)).toBe(true);
+    expect(codeOf(() => core.open(saved))).toBe('password');
+    const reopened = core.open(saved, FIXTURE_PASSWORD);
+    expect(core.annotations(reopened.id, 0).map((a) => a.subtype)).toEqual(['Highlight']);
+    core.close(reopened.id);
+    expect((await pdfjsAnnotations(saved, 1, FIXTURE_PASSWORD)).map((a) => a.subtype)).toEqual(['Highlight']);
+    // Nada descifrado en los bytes: el /NM nuevo va cifrado.
+    expect(latin1(saved)).not.toContain('pdefinitive-cifrado');
+
+    // Con el cifrado quitado a propósito (gancho de pruebas): `encryption`, y el documento sigue.
+    expect(codeOf(() => core.saveChanges(id, changes, { breakEncryption: true }))).toBe('encryption');
+    expect(core.pageSizes(id)).toHaveLength(2);
+    core.close(id);
+  });
+
+  test('anotado.pdf: a color change and a deletion are saved; the other annotations are not rewritten', async () => {
+    const original = readFixture('anotado.pdf');
+    const before = await pdfjsAnnotations(original, 1);
+    const objectOf = (subtype: string) =>
+      Number(before.find((a) => a.subtype === subtype)!.id.replace('R', ''));
+    const { id } = core.open(original);
+    const list = core.annotations(id, 0);
+    const highlight = list.find((a) => a.subtype === 'Highlight')!.key!;
+    const underline = list.find((a) => a.subtype === 'Underline')!.key!;
+    // Como la interfaz: en la vista, cambiar el color y ocultar.
+    core.updateAnnotation(id, 0, highlight, { color: BLUE });
+    core.setAnnotationHidden(id, 0, underline, true);
+    const saved = core.saveChanges(id, [
+      { kind: 'edit', page: 0, key: highlight, edit: { color: BLUE } },
+      { kind: 'delete', page: 0, key: underline },
+    ]);
+    core.close(id);
+    expect(prefixIntact(original, saved)).toBe(true);
+
+    const after = await pdfjsAnnotations(saved, 1);
+    expect(after.map((a) => a.subtype)).toEqual(['Highlight', 'StrikeOut', 'FreeText', 'Link']);
+    expect(Array.from(after[0].color)).toEqual([BLUE.r, BLUE.g, BLUE.b]);
+    const written = annexObjects(original, saved);
+    expect(written.has(objectOf('Highlight'))).toBe(true);
+    for (const untouched of ['StrikeOut', 'FreeText', 'Link'])
+      expect(written.has(objectOf(untouched)), untouched).toBe(false);
+    const secondPage = await pdfjsAnnotations(original, 2);
+    for (const a of secondPage) expect(written.has(Number(a.id.replace('R', ''))), a.subtype).toBe(false);
+  });
+
+  test('anotado.pdf: deleting the note of another reader removes its Popup too', async () => {
+    const original = readFixture('anotado.pdf');
+    const { id } = core.open(original);
+    const note = core.annotations(id, 1).find((a) => a.subtype === 'Text')!.key!;
+    core.setAnnotationHidden(id, 1, note, true);
+    const saved = core.saveChanges(id, [{ kind: 'delete', page: 1, key: note }]);
+    core.close(id);
+    expect((await pdfjsAnnotations(saved, 2)).map((a) => a.subtype)).toEqual([]);
+  });
+
+  test('CA8: what is created and deleted without saving in between never reaches the file, not even hidden', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const lines = TEXT_LINES[0].map(([, text]) => text);
+    const gone = 'Nota que no se guarda, ñandú';
+    const goneLoose = 'Otra nota borrada: pingüino';
+    const created = (
+      page: number,
+      mark: ReturnType<typeof markOnLine>,
+      extra: Partial<Created>,
+    ): Created => ({
+      page,
+      key: mark.key,
+      subtype: 'Highlight',
+      name: mark.key.slice(3),
+      color: mark.color,
+      quads: mark.quads,
+      text: '',
+      contents: '',
+      top: 0,
+      left: 0,
+      ...extra,
+    });
+    // Como la interfaz: crear en la vista y borrar (ocultar), sin guardar entre medias.
+    const first = markOnLine(id, 0, lines[1], 'Highlight', 'pdefinitive-borrada-1');
+    core.updateAnnotation(id, 0, first.key, { contents: gone });
+    core.setAnnotationHidden(id, 0, first.key, true);
+    const loose = core.createAnnotation(id, 0, {
+      subtype: 'Text',
+      name: 'pdefinitive-borrada-2',
+      at: { x: 0.8, y: 0.1 },
+      contents: goneLoose,
+    });
+    core.setAnnotationHidden(id, 0, loose.key, true);
+    const kept = markOnLine(id, 0, lines[2], 'Underline', 'pdefinitive-se-queda');
+    const steps: Step[] = [
+      [{ kind: 'create', mark: created(0, first, { contents: gone }) }],
+      [{ kind: 'delete', page: 0, key: first.key }],
+      [
+        {
+          kind: 'create',
+          mark: created(0, { ...loose, color: YELLOW }, { subtype: 'Text', contents: goneLoose }),
+        },
+      ],
+      [{ kind: 'delete', page: 0, key: loose.key }],
+      [{ kind: 'create', mark: created(0, kept, { subtype: 'Underline' }) }],
+    ];
+    const changes = saveChangesOf(netChanges(steps));
+    expect(changes.map((c) => c.kind)).toEqual(['create']);
+    const saved = core.saveChanges(id, changes);
+    core.close(id);
+
+    expect((await pdfjsAnnotations(saved, 1)).map((a) => a.subtype)).toEqual(['Underline']);
+    const text = latin1(saved);
+    for (const name of ['pdefinitive-borrada-1', 'pdefinitive-borrada-2']) expect(text).not.toContain(name);
+    for (const contents of [gone, goneLoose]) {
+      const utf16be = Buffer.from(contents, 'utf16le').swap16();
+      const forms = [
+        Buffer.from(contents, 'latin1').toString('latin1'),
+        Buffer.from(contents, 'utf8').toString('latin1'),
+        utf16be.toString('latin1'),
+        Buffer.from(contents, 'latin1').toString('hex'),
+        utf16be.toString('hex'),
+      ];
+      for (const form of forms) {
+        expect(text.includes(form), `${contents}: ${form}`).toBe(false);
+        expect(text.toLowerCase().includes(form.toLowerCase()), `${contents}: ${form}`).toBe(false);
+      }
+    }
+  });
+
+  test('markSaved: the view moves to the saved bytes, and the next save appends another annex', () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const mark = markOnLine(id, 0, KNOWN_LINE, 'Highlight', 'pdefinitive-primera');
+    const first = core.saveChanges(id, [
+      {
+        kind: 'create',
+        page: 0,
+        annotation: { subtype: 'Highlight', name: 'pdefinitive-primera', color: YELLOW, quads: mark.quads },
+      },
+    ]);
+    // Bytes que no abren: error, y la vista sigue con lo que tenía.
+    expect(codeOf(() => core.markSaved(id, new TextEncoder().encode('no es un PDF')))).toBe('format');
+    expect(core.annotations(id, 0).map((a) => a.key)).toEqual([mark.key]);
+    core.markSaved(id, first);
+    expect(core.annotations(id, 0).map((a) => a.key)).toEqual([mark.key]);
+    expect(core.annotationList(id, 0, 1).map((e) => e.key)).toEqual([mark.key]);
+
+    const second = core.saveChanges(id, [{ kind: 'edit', page: 0, key: mark.key, edit: { color: BLUE } }]);
+    expect(prefixIntact(first, second)).toBe(true);
+    expect(prefixIntact(original, second)).toBe(true);
+    core.markSaved(id, second);
+    expect(core.annotations(id, 0)[0].color).toEqual(BLUE);
+    core.close(id);
+  });
+
+  test('without changes, saveChanges gives the file as saved; on a closed document, an error', () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    expect(Buffer.from(core.saveChanges(id, [])).equals(Buffer.from(original))).toBe(true);
+    expect(codeOf(() => core.saveChanges(id, [{ kind: 'delete', page: 0, key: 'nm:no-existe' }]))).toBe(
+      'operation',
+    );
+    core.close(id);
+    expect(codeOf(() => core.saveChanges(id, [{ kind: 'delete', page: 0, key: 'nm:x' }]))).toBe('document');
+  });
+
+  test('a signed file stays verifiable after two saves (two appended revisions)', () => {
+    // Verificador y anexo escrito a mano, como lo añadiría otro lector: la firma sigue válida.
+    const signed = appendRevision(readFixture('firmado.pdf'), 'Otra revisión');
+    expect(verifySignatures(signed)[0].valid).toBe(true);
+    const { id } = core.open(new Uint8Array(signed));
+    const saved = core.saveChanges(id, [
+      {
+        kind: 'create',
+        page: 0,
+        annotation: {
+          subtype: 'Text',
+          name: 'pdefinitive-tercera',
+          rect: { left: 400, bottom: 700, right: 420, top: 720 },
+        },
+      },
+    ]);
+    core.close(id);
+    expect(verifySignatures(saved)[0].valid).toBe(true);
   });
 });

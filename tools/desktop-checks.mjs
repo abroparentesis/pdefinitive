@@ -626,13 +626,14 @@ async function checks() {
         const good = await page.evaluate(async (path) => {
           const { engine, platform, tabs } = window.__harness;
           const id = tabs().find((t) => t.name === 'p2.pdf').docId;
-          await engine.createHighlight(id, 0, [{ left: 72, bottom: 715, right: 330, top: 770 }], {
-            r: 255,
-            g: 220,
-            b: 0,
-            opacity: 0.5,
-          });
-          const bytes = await engine.save(id, { incremental: true });
+          // D-02: el resaltado, aplicado a los bytes guardados en un documento aparte.
+          const highlight = {
+            subtype: 'Highlight',
+            name: 'pdefinitive-comprobacion',
+            color: { r: 255, g: 220, b: 0 },
+            quads: [{ left: 72, bottom: 715, right: 330, top: 770 }],
+          };
+          const bytes = await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]);
           const ok = await platform.saveAs(bytes, 'p2.pdf');
           const reread = new Uint8Array(await window.__TAURI_INTERNALS__.invoke('read_file', { path }));
           const rereadBytes = reread.length; // open() se lleva el búfer al Worker

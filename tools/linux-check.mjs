@@ -241,8 +241,8 @@ try {
       `const path = arguments[0];
       const { engine, tabs } = window.__harness;
       const id = tabs().find((t) => t.name === 'mil.pdf').docId;
-      await engine.createHighlight(id, 0, [{ left: 72, bottom: 600, right: 400, top: 640 }], { r: 255, g: 220, b: 0, opacity: 0.5 });
-      const bytes = await engine.save(id, { incremental: true });
+      const highlight = { subtype: 'Highlight', name: 'pdefinitive-linux', color: { r: 255, g: 220, b: 0 }, quads: [{ left: 72, bottom: 600, right: 400, top: 640 }] };
+      const bytes = await engine.saveChanges(id, [{ kind: 'create', page: 0, annotation: highlight }]);
       const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
       const sha256 = Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('');
       const length = bytes.length;

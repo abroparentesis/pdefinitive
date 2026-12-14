@@ -15,7 +15,6 @@ import {
   type Area,
   type CharRange,
   type Clip,
-  type Color,
   type Destination,
   type DocumentId,
   type EditableSubtype,
@@ -29,6 +28,7 @@ import {
   type Rect,
   type Rgb,
   type Rotation,
+  type SaveChange,
   type SearchMatch,
   type Size,
   type TextRun,
@@ -41,8 +41,7 @@ import { findAll, foldPage, foldQuery } from './text';
 const FPDF_ANNOT = 0x01;
 const FPDF_REVERSE_BYTE_ORDER = 0x10; // pinta en RGBA en vez de BGRA
 const FPDF_INCREMENTAL = 1;
-const FPDF_NO_INCREMENTAL = 2;
-const FPDF_ANNOT_HIGHLIGHT = 9;
+const FPDF_REMOVE_SECURITY = 3; // solo el gancho de pruebas de CA14
 const FPDF_ANNOT_POPUP = 16;
 const FPDF_ANNOT_APPEARANCEMODE_NORMAL = 0;
 // Icono de una Text en EPDFAnnot_SetName (0 Comment, 1 Key, 2 Note, 3 Help…): /Name /Comment.
@@ -174,6 +173,19 @@ export interface RgbaBitmap {
   height: number;
   /** RGBA, `width * height * 4` bytes. */
   pixels: Uint8ClampedArray<ArrayBuffer>;
+}
+
+/** Sitio de una anotación en una página: su número de objeto y su índice en `/Annots`. */
+interface AnnotPlace {
+  object: number;
+  index: number;
+}
+
+/** Lo que toca un cambio al guardar, sacado del documento de la vista (Core.saveChanges). */
+interface SavePlace {
+  pageObject: number;
+  target: AnnotPlace | null;
+  popup: AnnotPlace | null;
 }
 
 interface OpenEntry {
@@ -400,53 +412,6 @@ export class Core {
     });
   }
 
-  /** Crea una anotación /Highlight estándar con /QuadPoints, color, opacidad y apariencia generada
-   *  (ADR-003), para que se vea igual en cualquier lector. */
-  createHighlight(id: DocumentId, page: number, rects: Rect[], color: Color): void {
-    if (rects.length === 0) throw new EngineError('operation', 'Un resaltado necesita al menos un cuadro.');
-    this.withPage(id, page, (pagePtr) => {
-      const annot = this.m.FPDFPage_CreateAnnot(pagePtr, FPDF_ANNOT_HIGHLIGHT);
-      if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
-      const ptr = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
-      try {
-        const alpha = Math.round(Math.min(1, Math.max(0, color.opacity)) * 255);
-        this.check(
-          this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b, alpha),
-        );
-        const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
-        for (const r of rects) {
-          // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
-          new Float32Array(this.heap().buffer, ptr, 8).set([
-            r.left, r.top, r.right, r.top, r.left, r.bottom, r.right, r.bottom,
-          ]); // prettier-ignore
-          this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, ptr));
-          bounds.left = Math.min(bounds.left, r.left);
-          bounds.bottom = Math.min(bounds.bottom, r.bottom);
-          bounds.right = Math.max(bounds.right, r.right);
-          bounds.top = Math.max(bounds.top, r.top);
-        }
-        // FS_RECTF: left, top, right, bottom.
-        new Float32Array(this.heap().buffer, ptr, 4).set([
-          bounds.left,
-          bounds.top,
-          bounds.right,
-          bounds.bottom,
-        ]);
-        this.check(this.m.FPDFAnnot_SetRect(annot, ptr));
-        this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
-        this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
-      } catch (error) {
-        // Una anotación a medio hacer no se queda en la página.
-        const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, annot);
-        if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
-        throw error;
-      } finally {
-        this.free(ptr);
-        this.m.FPDFPage_CloseAnnot(annot);
-      }
-    });
-  }
-
   // --- Anotaciones de la spec 002 (tasks.md, «Anotaciones en el motor») ---
 
   /**
@@ -499,6 +464,19 @@ export class Core {
     page: number,
     annotation: NewAnnotation,
   ): { key: AnnotationKey; quads: Rect[] } {
+    return this.withPage(id, page, (pagePtr) => this.createOn(pagePtr, annotation, true));
+  }
+
+  /**
+   * Crea la anotación en una página cargada: la de la vista o, al guardar, la del documento aparte.
+   * Con `unique`, comprueba antes que su `/NM` no está ya en la página. Al guardar no: leería todas las
+   * anotaciones de la página, y el guardado incremental reescribe todo lo leído (D-02).
+   */
+  private createOn(
+    pagePtr: number,
+    annotation: NewAnnotation,
+    unique: boolean,
+  ): { key: AnnotationKey; quads: Rect[] } {
     const subtype = annotation?.subtype;
     if (subtype !== 'Text' && !MARK_SUBTYPES.includes(subtype))
       throw new EngineError('operation', `Tipo de anotación desconocido: ${String(subtype)}.`);
@@ -508,76 +486,70 @@ export class Core {
     const contents = annotation.contents ?? '';
     if (typeof contents !== 'string') throw new EngineError('operation', 'La nota tiene que ser un texto.');
     if (annotation.subtype !== 'Text') this.checkColor(annotation.color);
-    return this.withPage(id, page, (pagePtr) => {
-      const existing = this.findAnnot(pagePtr, `nm:${name}`, false);
-      if (existing) {
-        this.m.FPDFPage_CloseAnnot(existing);
-        throw new EngineError('operation', `Ya hay una anotación con el /NM ${name} en la página.`);
-      }
-      const scratch = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
+    const existing = unique ? this.findAnnot(pagePtr, `nm:${name}`, false) : 0;
+    if (existing) {
+      this.m.FPDFPage_CloseAnnot(existing);
+      throw new EngineError('operation', `Ya hay una anotación con el /NM ${name} en la página.`);
+    }
+    const scratch = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
+    try {
+      const quads =
+        annotation.subtype === 'Text'
+          ? [annotation.rect ? checkedRect(annotation.rect) : this.noteRect(pagePtr, annotation.at, scratch)]
+          : (annotation.quads ?? (annotation.chars ? this.charQuads(pagePtr, annotation.chars) : []));
+      if (quads.length === 0 || quads.length > MAX_QUADS_PER_MARK)
+        throw new EngineError('operation', 'Una marca necesita al menos un cuadrilátero.');
+      const annot = this.m.EPDFPage_CreateAnnot(pagePtr, SUBTYPES.indexOf(annotation.subtype));
+      if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
       try {
-        const quads =
-          annotation.subtype === 'Text'
-            ? [
-                annotation.rect
-                  ? checkedRect(annotation.rect)
-                  : this.noteRect(pagePtr, annotation.at, scratch),
-              ]
-            : (annotation.quads ?? (annotation.chars ? this.charQuads(pagePtr, annotation.chars) : []));
-        if (quads.length === 0 || quads.length > MAX_QUADS_PER_MARK)
-          throw new EngineError('operation', 'Una marca necesita al menos un cuadrilátero.');
-        const annot = this.m.EPDFPage_CreateAnnot(pagePtr, SUBTYPES.indexOf(annotation.subtype));
-        if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
-        try {
-          if (annotation.subtype === 'Text') {
-            const [rect] = quads;
-            const { r, g, b } = NOTE_COLOR;
-            this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
-            this.setRect(annot, rect, scratch);
-            this.check(this.m.EPDFAnnot_SetName(annot, TEXT_ICON_COMMENT));
-          } else {
-            const { r, g, b } = annotation.color;
-            this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
-            const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
-            for (const q of quads) {
-              // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
-              new Float32Array(this.heap().buffer, scratch, 8).set([
-                q.left,
-                q.top,
-                q.right,
-                q.top,
-                q.left,
-                q.bottom,
-                q.right,
-                q.bottom,
-              ]);
-              this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, scratch));
-              bounds.left = Math.min(bounds.left, q.left);
-              bounds.bottom = Math.min(bounds.bottom, q.bottom);
-              bounds.right = Math.max(bounds.right, q.right);
-              bounds.top = Math.max(bounds.top, q.top);
-            }
-            this.setRect(annot, bounds, scratch);
+        if (annotation.subtype === 'Text') {
+          const [rect] = quads;
+          const { r, g, b } = NOTE_COLOR;
+          this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
+          this.setRect(annot, rect, scratch);
+          this.check(this.m.EPDFAnnot_SetName(annot, TEXT_ICON_COMMENT));
+        } else {
+          const { r, g, b } = annotation.color;
+          this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
+          const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
+          for (const q of quads) {
+            // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
+            new Float32Array(this.heap().buffer, scratch, 8).set([
+              q.left,
+              q.top,
+              q.right,
+              q.top,
+              q.left,
+              q.bottom,
+              q.right,
+              q.bottom,
+            ]);
+            this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, scratch));
+            bounds.left = Math.min(bounds.left, q.left);
+            bounds.bottom = Math.min(bounds.bottom, q.bottom);
+            bounds.right = Math.max(bounds.right, q.right);
+            bounds.top = Math.max(bounds.top, q.top);
           }
-          this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
-          this.setAnnotString(annot, 'NM', name);
-          this.setAnnotString(annot, 'M', pdfDate(new Date()));
-          if (contents !== '') this.setAnnotString(annot, 'Contents', contents);
-          if (annotation.subtype === 'Text') this.setNoteAppearance(annot, quads[0]);
-          else this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
-          // Una nota suelta lleva siempre su Popup; una marca, solo si tiene nota.
-          if (annotation.subtype === 'Text' || contents !== '') this.addPopup(pagePtr, annot, scratch);
-        } catch (error) {
-          this.discard(pagePtr, annot);
-          throw error;
-        } finally {
-          this.m.FPDFPage_CloseAnnot(annot);
+          this.setRect(annot, bounds, scratch);
         }
-        return { key: `nm:${name}`, quads };
+        this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
+        this.setAnnotString(annot, 'NM', name);
+        this.setAnnotString(annot, 'M', pdfDate(new Date()));
+        if (contents !== '') this.setAnnotString(annot, 'Contents', contents);
+        if (annotation.subtype === 'Text') this.setNoteAppearance(annot, quads[0]);
+        else this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+        // Una nota suelta lleva siempre su Popup; una marca, solo si tiene nota.
+        if (annotation.subtype === 'Text' || contents !== '') this.addPopup(pagePtr, annot, scratch);
+      } catch (error) {
+        this.discard(pagePtr, annot);
+        throw error;
       } finally {
-        this.free(scratch);
+        this.m.FPDFPage_CloseAnnot(annot);
       }
-    });
+      return { key: `nm:${name}`, quads };
+    } finally {
+      this.free(scratch);
+    }
   }
 
   /**
@@ -588,51 +560,64 @@ export class Core {
    * de color (spec 002, F-10).
    */
   updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, edit: AnnotationEdit): void {
+    this.checkEdit(edit);
+    this.withPage(id, page, (pagePtr) => {
+      const annot = this.findAnnot(pagePtr, key, true);
+      try {
+        this.updateOn(pagePtr, annot, edit);
+      } finally {
+        this.m.FPDFPage_CloseAnnot(annot);
+      }
+    });
+  }
+
+  private checkEdit(edit: AnnotationEdit): void {
     const { color, contents } = edit ?? {};
     if (color === undefined && contents === undefined)
       throw new EngineError('operation', 'No hay nada que cambiar en la anotación.');
     if (color !== undefined) this.checkColor(color);
     if (contents !== undefined && typeof contents !== 'string')
       throw new EngineError('operation', 'La nota tiene que ser un texto.');
-    this.withPage(id, page, (pagePtr) => {
-      const annot = this.findAnnot(pagePtr, key, true);
-      const scratch = this.alloc(32);
-      try {
-        const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
-        const mark = (MARK_SUBTYPES as readonly string[]).includes(subtype);
-        if (!mark && subtype !== 'Text')
-          throw new EngineError('operation', `Una anotación ${subtype} no se edita.`);
-        if (color !== undefined && !mark)
-          throw new EngineError('operation', `El color de una anotación ${subtype} no se edita.`);
-        if (contents !== undefined) {
-          const popup = this.popupOf(annot);
-          if (!popup) {
-            if (contents !== '') this.addPopup(pagePtr, annot, scratch);
-          } else {
-            try {
-              if (contents === '' && mark) {
-                const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
-                this.check(this.m.EPDFAnnot_SetLinkedAnnot(annot, 'Popup', 0));
-                if (index >= 0) this.check(this.m.FPDFPage_RemoveAnnot(pagePtr, index));
-              }
-            } finally {
-              this.m.FPDFPage_CloseAnnot(popup);
+  }
+
+  /** Aplica la edición a una anotación ya encontrada (no la cierra): en la vista o al guardar. */
+  private updateOn(pagePtr: number, annot: number, edit: AnnotationEdit): void {
+    const { color, contents } = edit;
+    const scratch = this.alloc(32);
+    try {
+      const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
+      const mark = (MARK_SUBTYPES as readonly string[]).includes(subtype);
+      if (!mark && subtype !== 'Text')
+        throw new EngineError('operation', `Una anotación ${subtype} no se edita.`);
+      if (color !== undefined && !mark)
+        throw new EngineError('operation', `El color de una anotación ${subtype} no se edita.`);
+      if (contents !== undefined) {
+        const popup = this.popupOf(annot);
+        if (!popup) {
+          if (contents !== '') this.addPopup(pagePtr, annot, scratch);
+        } else {
+          try {
+            if (contents === '' && mark) {
+              const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
+              this.check(this.m.EPDFAnnot_SetLinkedAnnot(annot, 'Popup', 0));
+              if (index >= 0) this.check(this.m.FPDFPage_RemoveAnnot(pagePtr, index));
             }
+          } finally {
+            this.m.FPDFPage_CloseAnnot(popup);
           }
-          this.setAnnotString(annot, 'Contents', contents);
         }
-        // FPDFAnnot_SetColor no vale con una /AP ya hecha; EPDFAnnot_SetColor sí, y deja /CA como esté.
-        if (color !== undefined)
-          this.check(this.m.EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b));
-        this.setAnnotString(annot, 'M', pdfDate(new Date()));
-        if (mark) this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
-        else if (!this.m.EPDFAnnot_HasAppearanceStream(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL))
-          this.setNoteAppearance(annot, this.rectOf(annot, scratch));
-      } finally {
-        this.free(scratch);
-        this.m.FPDFPage_CloseAnnot(annot);
+        this.setAnnotString(annot, 'Contents', contents);
       }
-    });
+      // FPDFAnnot_SetColor no vale con una /AP ya hecha; EPDFAnnot_SetColor sí, y deja /CA como esté.
+      if (color !== undefined)
+        this.check(this.m.EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b));
+      this.setAnnotString(annot, 'M', pdfDate(new Date()));
+      if (mark) this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+      else if (!this.m.EPDFAnnot_HasAppearanceStream(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL))
+        this.setNoteAppearance(annot, this.rectOf(annot, scratch));
+    } finally {
+      this.free(scratch);
+    }
   }
 
   /** Oculta o muestra una anotación (marca `Hidden`) con su `Popup`: el documento de la vista no borra
@@ -1462,14 +1447,237 @@ export class Core {
     }
   }
 
-  /** Serializa el documento. Incremental: los bytes originales quedan intactos al principio y los
-   *  cambios se añaden detrás (constitución §3: conserva las firmas digitales). */
-  save(id: DocumentId, incremental: boolean): Uint8Array<ArrayBuffer> {
-    const { doc } = this.entry(id);
+  // --- Guardar (spec 002, D-02; tasks.md, «Lista de cambios, deshacer y D-02») ---
+
+  /**
+   * D-02: guarda desde un documento aparte, abierto con los bytes del fichero tal como está guardado
+   * (con su contraseña), al que se aplican los cambios netos de verdad: crear, editar y borrar, con su
+   * `Popup`. El documento de la vista ni cambia ni se guarda. El resultado es incremental (los bytes
+   * guardados, intactos, al principio) y está comprobado: abre y, si el original estaba cifrado, sigue
+   * cifrado con la misma contraseña; si no, da `encryption` y ningún byte (CA14).
+   *
+   * El guardado incremental de PDFium reescribe todo objeto que el documento haya leído (medido: con
+   * la página cargada por su índice, una anotación en la página 1.000 del PDF de 1.000 páginas añadía
+   * 169 KB, los diccionarios de todas las páginas anteriores). Por eso la página se carga por su número
+   * de objeto, y lo que se edita o se borra, por su índice en `/Annots`, comprobado con su número de
+   * objeto: las demás anotaciones de la página no se leen ni se reescriben. Las dos cosas se sacan del
+   * documento de la vista, que se abrió con los mismos bytes.
+   */
+  saveChanges(
+    id: DocumentId,
+    changes: readonly SaveChange[],
+    test: { breakEncryption?: boolean } = {},
+  ): Uint8Array<ArrayBuffer> {
+    const entry = this.entry(id);
+    if (!Array.isArray(changes)) throw new EngineError('operation', 'Los cambios tienen que ser una lista.');
+    // Sin cambios, nada que añadir: el fichero tal como está guardado.
+    if (changes.length === 0) return this.heap().slice(entry.data, entry.data + entry.size);
+    const places = changes.map((change) => this.placeOf(entry.doc, change));
+    const encrypted = this.m.EPDF_IsEncrypted(entry.doc);
+    const bytes = this.withFileDocument(entry, 'guardar', (doc) => {
+      changes.forEach((change, k) => this.applyToFile(doc, change, places[k]));
+      // Gancho de pruebas (CA14): un resultado sin el cifrado, para que la comprobación lo rechace.
+      return this.serialize(doc, test.breakEncryption ? FPDF_REMOVE_SECURITY : FPDF_INCREMENTAL);
+    });
+    this.checkSaved(entry, bytes, encrypted);
+    return bytes;
+  }
+
+  /**
+   * Cuando la plataforma confirma la escritura: el documento pasa a los bytes guardados (la vista, la
+   * búsqueda, la vista Anotaciones y el siguiente guardado). Se abre con ellos un documento nuevo para
+   * la vista, que muestra lo mismo que el anterior, y el anterior se cierra: no quedan dos copias del
+   * fichero en la memoria del motor. Si los bytes no abren, todo sigue como estaba.
+   */
+  markSaved(id: DocumentId, bytes: Uint8Array): void {
+    const entry = this.entry(id);
+    if (bytes.length === 0) throw new EngineError('format', 'El fichero está vacío.');
+    const data = this.alloc(bytes.length);
+    this.heap().set(bytes, data);
+    const doc = this.m.FPDF_LoadMemDocument(data, bytes.length, entry.password);
+    if (!doc) {
+      const code = this.m.FPDF_GetLastError();
+      this.free(data);
+      throw openError(code);
+    }
+    if (this.m.FPDF_GetPageCount(doc) !== this.m.FPDF_GetPageCount(entry.doc)) {
+      this.m.FPDF_CloseDocument(doc);
+      this.free(data);
+      throw new EngineError('operation', 'Lo guardado no tiene las mismas páginas.');
+    }
+    this.m.FPDF_CloseDocument(entry.doc);
+    this.free(entry.data);
+    Object.assign(entry, { doc, data, size: bytes.length });
+  }
+
+  /** Dónde está, en el documento de la vista, lo que toca un cambio: el número de objeto de la página
+   *  y, si edita o borra, el de la anotación y su `Popup`, con su índice en `/Annots`. */
+  private placeOf(viewDoc: number, change: SaveChange): SavePlace {
+    const kind = change?.kind;
+    if (kind !== 'create' && kind !== 'edit' && kind !== 'delete')
+      throw new EngineError('operation', `Cambio desconocido: ${String(kind)}.`);
+    return this.withDocPage(viewDoc, change.page, (pagePtr) => {
+      const pageObject = this.m.EPDFDoc_GetPageObjectNumberByIndex(viewDoc, change.page);
+      if (change.kind === 'create') return { pageObject, target: null, popup: null };
+      const annot = this.findAnnot(pagePtr, change.key, true);
+      try {
+        const popup = this.popupOf(annot);
+        let popupPlace: AnnotPlace | null = null;
+        if (popup) {
+          popupPlace = this.annotPlace(pagePtr, popup);
+          this.m.FPDFPage_CloseAnnot(popup);
+        }
+        return { pageObject, target: this.annotPlace(pagePtr, annot), popup: popupPlace };
+      } finally {
+        this.m.FPDFPage_CloseAnnot(annot);
+      }
+    });
+  }
+
+  private annotPlace(pagePtr: number, annot: number): AnnotPlace {
+    return {
+      object: this.m.EPDFAnnot_GetObjectNumber(annot),
+      index: this.m.FPDFPage_GetAnnotIndex(pagePtr, annot),
+    };
+  }
+
+  /** Aplica un cambio al documento aparte, en su página cargada por número de objeto. */
+  private applyToFile(doc: number, change: SaveChange, place: SavePlace): void {
+    const pagePtr = place.pageObject > 0 ? this.m.EPDFDoc_LoadPageByObjectNumber(doc, place.pageObject) : 0;
+    const apply = (page: number) => {
+      switch (change.kind) {
+        case 'create':
+          this.createOn(page, change.annotation, false);
+          return;
+        case 'edit': {
+          this.checkEdit(change.edit);
+          const annot = this.annotAt(page, place.target!);
+          try {
+            this.updateOn(page, annot, change.edit);
+          } finally {
+            this.m.FPDFPage_CloseAnnot(annot);
+          }
+          return;
+        }
+        case 'delete':
+          this.removeFromFile(page, place);
+          return;
+      }
+    };
+    if (!pagePtr) {
+      // Sin número de objeto (no debería pasar): por su índice, que lee las páginas anteriores.
+      this.withDocPage(doc, change.page, apply);
+      return;
+    }
+    try {
+      apply(pagePtr);
+    } finally {
+      this.m.FPDF_ClosePage(pagePtr);
+    }
+  }
+
+  /**
+   * Índice en `/Annots` de la anotación de ese número de objeto: primero el que tenía en la vista, que
+   * solo lee esa anotación; si ahí hay otra, la busca por su número, leyendo las anteriores (y el
+   * guardado las reescribirá iguales). -1 si no está.
+   */
+  private indexIn(pagePtr: number, { object, index }: AnnotPlace): number {
+    if (object <= 0) return -1;
+    if (index >= 0 && index < this.m.FPDFPage_GetAnnotCount(pagePtr)) {
+      const annot = this.m.FPDFPage_GetAnnot(pagePtr, index);
+      if (annot) {
+        const same = this.m.EPDFAnnot_GetObjectNumber(annot) === object;
+        this.m.FPDFPage_CloseAnnot(annot);
+        if (same) return index;
+      }
+    }
+    const annot = this.m.EPDFPage_GetAnnotByObjectNumber(pagePtr, object);
+    if (!annot) return -1;
+    try {
+      return this.m.FPDFPage_GetAnnotIndex(pagePtr, annot);
+    } finally {
+      this.m.FPDFPage_CloseAnnot(annot);
+    }
+  }
+
+  /** La anotación de ese sitio en el documento aparte (hay que cerrarla). */
+  private annotAt(pagePtr: number, place: AnnotPlace): number {
+    const index = this.indexIn(pagePtr, place);
+    const annot = index >= 0 ? this.m.FPDFPage_GetAnnot(pagePtr, index) : 0;
+    if (!annot) throw new EngineError('operation', 'La anotación no está en el fichero guardado.');
+    return annot;
+  }
+
+  /** Borra de verdad una anotación con su `Popup`: el que tenía en la vista o, si allí ya no lo tenía,
+   *  el que enlaza en el fichero. Primero el de índice mayor, para que el otro no se mueva. */
+  private removeFromFile(pagePtr: number, place: SavePlace): void {
+    const index = this.indexIn(pagePtr, place.target!);
+    if (index < 0) throw new EngineError('operation', 'La anotación no está en el fichero guardado.');
+    let popupIndex = place.popup ? this.indexIn(pagePtr, place.popup) : -1;
+    if (popupIndex < 0) {
+      const annot = this.m.FPDFPage_GetAnnot(pagePtr, index);
+      const popup = annot ? this.popupOf(annot) : 0;
+      if (popup) {
+        popupIndex = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
+        this.m.FPDFPage_CloseAnnot(popup);
+      }
+      if (annot) this.m.FPDFPage_CloseAnnot(annot);
+    }
+    const indices = (popupIndex >= 0 ? [index, popupIndex] : [index]).sort((a, b) => b - a);
+    for (const i of indices) this.check(this.m.FPDFPage_RemoveAnnot(pagePtr, i));
+  }
+
+  /**
+   * Comprueba lo guardado antes de devolverlo: abre con la contraseña del documento y tiene páginas; si
+   * el original estaba cifrado, sigue cifrado, y sin la contraseña no abre si antes la pedía (si no,
+   * `encryption`); y empieza por los bytes guardados, intactos (constitución §3).
+   */
+  private checkSaved(entry: OpenEntry, bytes: Uint8Array, encrypted: boolean): void {
+    const data = this.alloc(bytes.length);
+    try {
+      this.heap().set(bytes, data);
+      const doc = this.m.FPDF_LoadMemDocument(data, bytes.length, entry.password);
+      if (!doc)
+        throw new EngineError('not_a_pdf', `Lo guardado no abre (error ${this.m.FPDF_GetLastError()}).`);
+      const pages = this.m.FPDF_GetPageCount(doc);
+      const stillEncrypted = this.m.EPDF_IsEncrypted(doc);
+      this.m.FPDF_CloseDocument(doc);
+      if (pages <= 0) throw new EngineError('not_a_pdf', 'Lo guardado no tiene páginas.');
+      if (encrypted) {
+        const lost = () =>
+          new EngineError('encryption', 'Lo guardado no conserva el cifrado del original: no se guarda.');
+        if (!stillEncrypted) throw lost();
+        if (entry.password !== '') {
+          const open = this.m.FPDF_LoadMemDocument(data, bytes.length, '');
+          if (open) {
+            this.m.FPDF_CloseDocument(open);
+            throw lost();
+          }
+          if (this.m.FPDF_GetLastError() !== 4) throw lost();
+        }
+      }
+      const heap = this.heap();
+      let intact = bytes.length > entry.size;
+      for (let i = 0; intact && i < entry.size; i++) intact = heap[entry.data + i] === bytes[i];
+      if (!intact)
+        throw new EngineError('operation', 'Lo guardado no empieza por el fichero tal como estaba.');
+    } finally {
+      this.free(data);
+    }
+  }
+
+  /** Solo para los tests del motor (core.test.ts): el documento de la vista serializado tal cual, para
+   *  ver lo que escriben sus operaciones. La app guarda con `saveChanges` (D-02), y el Worker no lo
+   *  expone. */
+  snapshot(id: DocumentId): Uint8Array<ArrayBuffer> {
+    return this.serialize(this.entry(id).doc, FPDF_INCREMENTAL);
+  }
+
+  private serialize(doc: number, flags: number): Uint8Array<ArrayBuffer> {
     const writer = this.m.PDFiumExt_OpenFileWriter();
     if (!writer) throw new EngineError('operation', 'Sin memoria para guardar.');
     try {
-      const ok = this.m.FPDF_SaveAsCopy(doc, writer, incremental ? FPDF_INCREMENTAL : FPDF_NO_INCREMENTAL);
+      const ok = this.m.FPDF_SaveAsCopy(doc, writer, flags);
       if (!ok) throw new EngineError('operation', 'PDFium no pudo guardar el documento.');
       const size = this.m.PDFiumExt_GetFileWriterSize(writer);
       const ptr = this.alloc(Math.max(1, size));

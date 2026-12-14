@@ -10,8 +10,17 @@ import type {
   Engine,
   MarkSubtype,
   Rgb,
+  SaveChange,
 } from '../../engine/engine';
-import { History, netChanges, overlayEntries, type Change, type Created, type Step } from './history';
+import {
+  History,
+  netChanges,
+  overlayEntries,
+  saveChangesOf,
+  type Change,
+  type Created,
+  type Step,
+} from './history';
 
 /** Lo seleccionado de una página, en caracteres de PDFium (`TextRun.start`), con su texto y dónde
  *  empieza en la página mostrada. */
@@ -88,6 +97,11 @@ export class TabAnnotations {
   readonly entries = $derived(overlayEntries(this.base, this.done));
   /** Hay cambios netos: el indicador de cambios sin guardar (F-11). */
   readonly dirty = $derived(netChanges(this.done).length > 0);
+
+  /** Los cambios netos de la sesión como los aplica el motor al guardar (D-02). */
+  saveChanges(): SaveChange[] {
+    return saveChangesOf(netChanges(this.done));
+  }
   /** Cambios de cada página: al cambiar, la página, sus teselas y su miniatura se pintan de nuevo. */
   private revisions = $state<Record<number, number>>({});
   private readonly history = new History();
