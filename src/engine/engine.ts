@@ -6,12 +6,13 @@ import {
   EngineError,
   type Annotation,
   type AnnotationEntry,
+  type AnnotationEdit,
   type AnnotationKey,
   type Clip,
   type Color,
   type Destination,
   type DocumentId,
-  type NewMark,
+  type NewAnnotation,
   type OpenDocument,
   type OperationName,
   type Operations,
@@ -20,7 +21,6 @@ import {
   type Place,
   type Rect,
   type RenderedPage,
-  type Rgb,
   type Rotation,
   type SearchMatch,
   type SerializedError,
@@ -291,17 +291,19 @@ export class Engine {
     return this.call('annotations', { id, page }, { signal });
   }
 
-  /** Crea una marca en el documento de la vista (spec 002). Devuelve su identidad y sus cuadriláteros. */
+  /** Crea una marca o una nota suelta en el documento de la vista (spec 002). Devuelve su identidad y
+   *  sus cuadriláteros (el rectángulo, en una nota suelta). */
   createAnnotation(
     id: DocumentId,
     page: number,
-    mark: NewMark,
+    annotation: NewAnnotation,
   ): Promise<{ key: AnnotationKey; quads: Rect[] }> {
-    return this.call('createAnnotation', { id, page, mark });
+    return this.call('createAnnotation', { id, page, annotation });
   }
 
-  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, color: Rgb): Promise<void> {
-    return this.call('updateAnnotation', { id, page, key, color });
+  /** Cambia el color de una marca o el texto de una nota en el documento de la vista. */
+  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, edit: AnnotationEdit): Promise<void> {
+    return this.call('updateAnnotation', { id, page, key, edit });
   }
 
   /** Entradas de la vista Anotaciones de las páginas [from, to), del fichero tal como está guardado. */

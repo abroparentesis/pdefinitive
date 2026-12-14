@@ -32,10 +32,28 @@ export interface SelectedAnnotation {
   color: Rgb | null;
 }
 
+/** El editor de nota abierto (spec 002, F-10): su anotación y el texto con que se abrió. */
+export interface NoteEditing extends Omit<SelectedAnnotation, 'key'> {
+  /** `null` mientras se crea su anotación: el editor se abre sin esperarla, y lo que se escribe
+   *  entretanto no se pierde. */
+  key: AnnotationKey | null;
+  /** Esc descarta lo escrito: vuelve a este texto. */
+  text: string;
+  /** Lo escrito entra en el paso que creó la anotación («Nota» desde la selección, nota suelta). */
+  joins: boolean;
+  /** Cambia con cada apertura: el editor empieza de nuevo. */
+  serial: number;
+  /** La anotación que se está creando, si aún no está. */
+  creating?: Promise<Created | undefined>;
+}
+
+/** El amarillo de una nota suelta (el del motor: el amarillo de P2). */
+export const NOTE_RGB: Rgb = { r: 255, g: 212, b: 0 };
+
 /** Lo que estas anotaciones usan del motor (los tests lo sustituyen). */
 export type AnnotationEngine = Pick<
   Engine,
-  'createAnnotation' | 'updateAnnotation' | 'setAnnotationHidden' | 'annotationList'
+  'annotations' | 'createAnnotation' | 'updateAnnotation' | 'setAnnotationHidden' | 'annotationList'
 >;
 
 /** Páginas de cada tramo de la vista Anotaciones, como los de la búsqueda. */
@@ -59,6 +77,10 @@ export class TabAnnotations {
   done = $state.raw<readonly Step[]>([]);
   undone = $state.raw<readonly Step[]>([]);
   selected = $state.raw<SelectedAnnotation | null>(null);
+  /** El editor de nota, si está abierto. */
+  editing = $state.raw<NoteEditing | null>(null);
+  /** «Añadir nota» activo: el siguiente clic en una página, o Intro, coloca una nota suelta. */
+  placing = $state(false);
   /** Entradas del fichero tal como está guardado, leídas por tramos, y si ya están todas. */
   base = $state.raw<AnnotationEntry[]>([]);
   baseDone = $state(false);
@@ -73,6 +95,7 @@ export class TabAnnotations {
   private listing: AbortController | null = null;
   /** Primera página que falta por leer en la vista Anotaciones: al volver a ella, sigue de ahí. */
   private listedUpTo = 0;
+  private serial = 0;
 
   constructor(
     private readonly engine: AnnotationEngine,
@@ -99,6 +122,8 @@ export class TabAnnotations {
     this.history.clear();
     this.sync();
     this.selected = null;
+    this.editing = null;
+    this.placing = false;
     this.stopList();
     this.base = [];
     this.baseDone = false;
@@ -109,10 +134,11 @@ export class TabAnnotations {
     this.selected = annotation;
   }
 
-  /** Crea una marca en cada página de la selección: un solo paso del historial. */
-  mark(subtype: MarkSubtype, ranges: readonly MarkRange[], color: Rgb): Promise<void> {
+  /** Crea una marca en cada página de la selección: un solo paso del historial. Devuelve las creadas. */
+  mark(subtype: MarkSubtype, ranges: readonly MarkRange[], color: Rgb): Promise<Created[]> {
     return this.run(async () => {
       const step: Change[] = [];
+      const created: Created[] = [];
       try {
         for (const range of ranges) {
           const name = newAnnotationName();
@@ -130,16 +156,142 @@ export class TabAnnotations {
             color,
             quads,
             text: range.text,
+            contents: '',
             top: range.top,
             left: range.left,
           };
           step.push({ kind: 'create', mark });
+          created.push(mark);
           this.bump(range.page);
         }
       } finally {
         // Lo que llegó a crearse queda en el historial: se puede deshacer aunque falle el resto.
         if (step.length > 0) this.commit(step);
       }
+      return created;
+    });
+  }
+
+  /** Coloca una nota suelta (F-10) con su esquina superior izquierda en `at` (fracciones de la página
+   *  mostrada sin girar): un paso del historial. Sale de «Añadir nota». */
+  addNote(page: number, at: { x: number; y: number }): Promise<Created> {
+    this.placing = false;
+    return this.run(async () => {
+      const name = newAnnotationName();
+      const { key, quads } = await this.engine.createAnnotation(this.docId, page, {
+        subtype: 'Text',
+        name,
+        at,
+      });
+      const note: Created = {
+        page,
+        key,
+        subtype: 'Text',
+        name,
+        color: NOTE_RGB,
+        quads,
+        text: '',
+        contents: '',
+        top: at.y,
+        left: at.x,
+      };
+      this.bump(page);
+      this.commit([{ kind: 'create', mark: note }]);
+      return note;
+    });
+  }
+
+  /** Abre el editor de nota de una anotación, con su texto. */
+  edit(target: SelectedAnnotation, text: string, joins = false): void {
+    this.placing = false;
+    this.editing = { ...target, text, joins, serial: ++this.serial };
+  }
+
+  /**
+   * Abre el editor de la nota de una anotación que se está creando («Nota» desde la selección, nota
+   * suelta): enseguida, para que lo que se escribe no se pierda. Lo escrito entra en el paso que la
+   * crea. Creada, queda seleccionada; si no se pudo crear, el editor se cierra.
+   */
+  editCreating(page: number, subtype: string, color: Rgb, creating: Promise<Created | undefined>): void {
+    this.placing = false;
+    const serial = ++this.serial;
+    this.editing = { page, key: null, subtype, color, text: '', joins: true, serial, creating };
+    creating.then(
+      (created) => {
+        if (!created) {
+          if (this.editing?.serial === serial) this.editing = null;
+          return;
+        }
+        const target = {
+          page: created.page,
+          key: created.key,
+          subtype: created.subtype,
+          color: created.color,
+        };
+        this.selected = target;
+        if (this.editing?.serial === serial)
+          this.editing = { ...this.editing, ...target, creating: undefined };
+      },
+      () => {
+        if (this.editing?.serial === serial) this.editing = null;
+      },
+    );
+  }
+
+  /** Abre el editor de la nota de la anotación seleccionada, con su texto entero (el de la vista
+   *  Anotaciones va recortado a 200 caracteres). */
+  editSelected(): Promise<void> {
+    return this.run(async () => {
+      const target = this.selected;
+      if (!target) return;
+      const found = (await this.engine.annotations(this.docId, target.page)).find(
+        (a) => a.key === target.key,
+      );
+      if (found && this.selected === target) this.edit(target, found.contents);
+    });
+  }
+
+  /** Cierra el editor: con `text`, aplica lo escrito si cambió (cuando su anotación esté creada); con
+   *  `null`, lo descarta (Esc). */
+  async closeNote(text: string | null): Promise<void> {
+    const editing = this.editing;
+    this.editing = null;
+    if (!editing || text === null || text === editing.text) return;
+    const created = editing.creating ? await editing.creating : undefined;
+    const key = editing.key ?? created?.key;
+    if (!key) return;
+    await this.setContents({ page: created?.page ?? editing.page, key }, editing.text, text, editing.joins);
+  }
+
+  /**
+   * Cambia el texto de la nota de una anotación (vacío: sin nota). Es un paso nuevo; con `joins`, entra
+   * en el último si es el que creó la anotación, y deshacerlo la quita con su nota (tasks.md).
+   */
+  setContents(
+    target: { page: number; key: AnnotationKey },
+    from: string,
+    to: string,
+    joins: boolean,
+  ): Promise<void> {
+    return this.run(async () => {
+      if (from === to) return;
+      await this.engine.updateAnnotation(this.docId, target.page, target.key, { contents: to });
+      this.bump(target.page);
+      const last = this.history.done.at(-1);
+      const at =
+        joins && last && this.history.undone.length === 0
+          ? last.findIndex(
+              (c) => c.kind === 'create' && c.mark.page === target.page && c.mark.key === target.key,
+            )
+          : -1;
+      if (last && at >= 0) {
+        this.history.amend(
+          last.map((c) =>
+            c.kind === 'create' && c === last[at] ? { kind: 'create', mark: { ...c.mark, contents: to } } : c,
+          ),
+        );
+        this.sync();
+      } else this.commit([{ kind: 'contents', page: target.page, key: target.key, from, to }]);
     });
   }
 
@@ -150,7 +302,7 @@ export class TabAnnotations {
       if (!target || target.subtype === 'Text') return;
       const from = target.color;
       if (from && from.r === color.r && from.g === color.g && from.b === color.b) return;
-      await this.engine.updateAnnotation(this.docId, target.page, target.key, color);
+      await this.engine.updateAnnotation(this.docId, target.page, target.key, { color });
       this.bump(target.page);
       this.commit([{ kind: 'color', page: target.page, key: target.key, from: from ?? color, to: color }]);
       if (this.selected?.key === target.key && this.selected.page === target.page)
@@ -232,9 +384,16 @@ export class TabAnnotations {
         await this.engine.setAnnotationHidden(this.docId, page, key, !forward);
         break;
       case 'color':
-        await this.engine.updateAnnotation(this.docId, page, key, forward ? change.to : change.from);
+        await this.engine.updateAnnotation(this.docId, page, key, {
+          color: forward ? change.to : change.from,
+        });
         if (this.selected?.key === key && this.selected.page === page)
           this.selected = { ...this.selected, color: forward ? change.to : change.from };
+        break;
+      case 'contents':
+        await this.engine.updateAnnotation(this.docId, page, key, {
+          contents: forward ? change.to : change.from,
+        });
         break;
       case 'delete':
         await this.engine.setAnnotationHidden(this.docId, page, key, forward);

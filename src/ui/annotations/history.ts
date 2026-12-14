@@ -3,20 +3,24 @@
  * sin DOM ni motor: los pasos que deshace y rehace Ctrl+Z, sus cambios netos (para guardar y para la
  * caída del Worker) y la vista Anotaciones sobre el fichero tal como está guardado.
  */
-import type { AnnotationEntry, AnnotationKey, MarkSubtype, Rect, Rgb } from '../../engine/engine';
+import type { AnnotationEntry, AnnotationKey, EditableSubtype, Rect, Rgb } from '../../engine/engine';
 
-/** Una marca creada en la sesión: lo que hace falta para crearla otra vez igual y para listarla. */
+/** Una marca o una nota suelta creada en la sesión: lo que hace falta para crearla otra vez igual y
+ *  para listarla. */
 export interface Created {
   page: number;
   key: AnnotationKey;
-  subtype: MarkSubtype;
+  subtype: EditableSubtype;
   /** Su `/NM`. */
   name: string;
   color: Rgb;
-  /** Cuadriláteros que calculó el motor: rehacer tras una caída y D-02 no vuelven a la selección. */
+  /** Cuadriláteros que calculó el motor (en una nota suelta, su rectángulo): rehacer tras una caída y
+   *  D-02 no vuelven a la selección ni al clic. */
   quads: Rect[];
-  /** Texto que tenía la selección (vista Anotaciones). */
+  /** Texto que tenía la selección (vista Anotaciones); vacío en una nota suelta. */
   text: string;
+  /** Su nota (`/Contents`): el texto que se aplicó al cerrar su editor, en el mismo paso. */
+  contents: string;
   /** Esquina superior izquierda en la página mostrada (fracciones), para ordenar la lista. */
   top: number;
   left: number;
@@ -26,6 +30,7 @@ export interface Created {
 export type Change =
   | { kind: 'create'; mark: Created }
   | { kind: 'color'; page: number; key: AnnotationKey; from: Rgb; to: Rgb }
+  | { kind: 'contents'; page: number; key: AnnotationKey; from: string; to: string }
   | { kind: 'delete'; page: number; key: AnnotationKey };
 
 /** Lo que deshace un Ctrl+Z: una selección que cruza dos páginas son dos marcas en un paso. */
@@ -34,7 +39,7 @@ export type Step = readonly Change[];
 /** Cambios netos: lo que hay que aplicar a los bytes guardados para tener lo que se ve. */
 export type NetChange =
   | { kind: 'create'; mark: Created }
-  | { kind: 'color'; page: number; key: AnnotationKey; color: Rgb }
+  | { kind: 'edit'; page: number; key: AnnotationKey; color?: Rgb; contents?: string }
   | { kind: 'delete'; page: number; key: AnnotationKey };
 
 /** Pila de hechos y de deshechos. Un paso nuevo vacía la de deshechos. */
@@ -57,6 +62,13 @@ export class History {
   push(step: Step): void {
     this.done = [...this.done, step];
     this.undone = [];
+  }
+
+  /** Cambia el último paso hecho por `step`: el texto que aplica el editor de nota entra en el paso que
+   *  creó su anotación («Nota» desde la pastilla de selección o una nota suelta: un solo Ctrl+Z). */
+  amend(step: Step): void {
+    if (this.done.length === 0) throw new Error('No hay ningún paso que cambiar.');
+    this.done = [...this.done.slice(0, -1), step];
   }
 
   /** Saca el último paso hecho (para deshacerlo), o `null`. */
@@ -87,37 +99,61 @@ const sameColor = (a: Rgb, b: Rgb) => a.r === b.r && a.g === b.g && a.b === b.b;
 
 /**
  * Los hechos, compactados: crear y luego editar es crear con lo último; crear y borrar no es nada;
- * varias ediciones son la última, y ninguna si deja el color que tenía; borrar lo que traía el fichero
- * es borrar. En el orden en que apareció cada anotación.
+ * varias ediciones son la última, y el color o el texto que vuelve a como estaba sale del cambio (si
+ * no queda nada, no hay cambio); borrar lo que traía el fichero es borrar. En el orden en que apareció
+ * cada anotación.
  */
 export function netChanges(steps: readonly Step[]): NetChange[] {
-  const slots = new Map<string, { net: NetChange | null; original: Rgb | null }>();
+  interface Slot {
+    net: NetChange | null;
+    /** Color y texto que tenía en el fichero, para ver si una edición vuelve a ellos. */
+    color?: Rgb;
+    contents?: string;
+  }
+  const slots = new Map<string, Slot>();
   for (const change of steps.flat()) {
     const page = change.kind === 'create' ? change.mark.page : change.page;
     const key = change.kind === 'create' ? change.mark.key : change.key;
     const id = `${page}\u0000${key}`;
-    const slot = slots.get(id);
+    let slot = slots.get(id);
     switch (change.kind) {
       case 'create':
-        slots.set(id, { net: { kind: 'create', mark: change.mark }, original: null });
+        slots.set(id, { net: { kind: 'create', mark: change.mark } });
         break;
       case 'color':
-        if (slot?.net?.kind === 'create')
-          slot.net = { kind: 'create', mark: { ...slot.net.mark, color: change.to } };
-        else if (slot?.net?.kind === 'color') slot.net = { ...slot.net, color: change.to };
-        else if (!slot)
-          slots.set(id, { net: { kind: 'color', page, key, color: change.to }, original: change.from });
+      case 'contents': {
+        const edit = change.kind === 'color' ? { color: change.to } : { contents: change.to };
+        if (slot?.net?.kind === 'create') {
+          slot.net = { kind: 'create', mark: { ...slot.net.mark, ...edit } };
+          break;
+        }
+        if (!slot) {
+          slot = { net: null };
+          slots.set(id, slot);
+        }
+        if (slot.net?.kind === 'delete') break;
+        if (change.kind === 'color' && !('color' in slot)) slot.color = change.from;
+        if (change.kind === 'contents' && !('contents' in slot)) slot.contents = change.from;
+        slot.net = { kind: 'edit', page, key, ...(slot.net?.kind === 'edit' ? slot.net : {}), ...edit };
         break;
+      }
       case 'delete':
         if (slot?.net?.kind === 'create') slot.net = null;
-        else slots.set(id, { net: { kind: 'delete', page, key }, original: slot?.original ?? null });
+        else slots.set(id, { ...slot, net: { kind: 'delete', page, key } });
         break;
     }
   }
   const nets: NetChange[] = [];
-  for (const { net, original } of slots.values()) {
+  for (const slot of slots.values()) {
+    const net = slot.net;
     if (!net) continue;
-    if (net.kind === 'color' && original && sameColor(net.color, original)) continue;
+    if (net.kind === 'edit') {
+      const edit: NetChange = { kind: 'edit', page: net.page, key: net.key };
+      if (net.color && !(slot.color && sameColor(net.color, slot.color))) edit.color = net.color;
+      if (net.contents !== undefined && net.contents !== slot.contents) edit.contents = net.contents;
+      if (edit.color || edit.contents !== undefined) nets.push(edit);
+      continue;
+    }
     nets.push(net);
   }
   return nets;
@@ -135,11 +171,11 @@ export function overlayEntries(base: readonly AnnotationEntry[], steps: readonly
   if (nets.length === 0) return base as AnnotationEntry[];
   const id = (page: number, key: string) => `${page}\u0000${key}`;
   const deleted = new Set<string>();
-  const colors = new Map<string, Rgb>();
+  const edits = new Map<string, { color?: Rgb; contents?: string }>();
   const added: AnnotationEntry[] = [];
   for (const net of nets) {
     if (net.kind === 'delete') deleted.add(id(net.page, net.key));
-    else if (net.kind === 'color') colors.set(id(net.page, net.key), net.color);
+    else if (net.kind === 'edit') edits.set(id(net.page, net.key), net);
     else {
       const m = net.mark;
       added.push({
@@ -150,15 +186,20 @@ export function overlayEntries(base: readonly AnnotationEntry[], steps: readonly
         top: m.top,
         left: m.left,
         text: entryText(m.text),
-        contents: '',
+        contents: entryText(m.contents),
       });
     }
   }
   const kept = base
     .filter((e) => !deleted.has(id(e.page, e.key)))
     .map((e) => {
-      const color = colors.get(id(e.page, e.key));
-      return color ? { ...e, color } : e;
+      const edit = edits.get(id(e.page, e.key));
+      if (!edit) return e;
+      return {
+        ...e,
+        ...(edit.color ? { color: edit.color } : {}),
+        ...(edit.contents !== undefined ? { contents: entryText(edit.contents) } : {}),
+      };
     });
   return [...kept, ...added].sort((a, b) => a.page - b.page || a.top - b.top || a.left - b.left);
 }

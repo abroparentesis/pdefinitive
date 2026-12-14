@@ -138,6 +138,29 @@ export interface NewMark {
   color: Rgb;
   chars?: CharRange;
   quads?: Rect[];
+  /** Su nota: el texto va en `/Contents`, con un `Popup` enlazado (F-10). Vacía o sin dar, ninguna. */
+  contents?: string;
+}
+
+/** Una nota suelta (spec 002, F-10): una anotación `Text` de 20 × 20 pt con su icono de bocadillo
+ *  amarillo y su `Popup`. */
+export interface NewNote {
+  subtype: 'Text';
+  name: string;
+  /** Esquina superior izquierda del icono en la página mostrada, en fracciones desde arriba a la
+   *  izquierda (el clic, o el centro de la zona visible). */
+  at?: { x: number; y: number };
+  /** O el rectángulo que dio la operación, en el espacio de usuario (rehacer, D-02). */
+  rect?: Rect;
+  contents?: string;
+}
+
+export type NewAnnotation = NewMark | NewNote;
+
+/** Lo que cambia de una anotación: el color (solo las marcas) y el texto de su nota. */
+export interface AnnotationEdit {
+  color?: Rgb;
+  contents?: string;
 }
 
 /** Destino en el documento: página (desde 0) y, si lo trae, el punto que va arriba a la izquierda,
@@ -264,8 +287,12 @@ export interface Operations {
   annotations: [{ id: DocumentId; page: number }, Annotation[]];
   // Spec 002 (tasks.md, «Anotaciones en el motor»): crear, editar y ocultar en el documento de la
   // vista, que nunca borra (borrar oculta) y nunca se guarda.
-  createAnnotation: [{ id: DocumentId; page: number; mark: NewMark }, { key: AnnotationKey; quads: Rect[] }];
-  updateAnnotation: [{ id: DocumentId; page: number; key: AnnotationKey; color: Rgb }, void];
+  // createAnnotation da los cuadriláteros de una marca, o el rectángulo de una nota suelta.
+  createAnnotation: [
+    { id: DocumentId; page: number; annotation: NewAnnotation },
+    { key: AnnotationKey; quads: Rect[] },
+  ];
+  updateAnnotation: [{ id: DocumentId; page: number; key: AnnotationKey; edit: AnnotationEdit }, void];
   setAnnotationHidden: [{ id: DocumentId; page: number; key: AnnotationKey; hidden: boolean }, void];
   // Entradas de la vista Anotaciones de las páginas [from, to), por tramos como la búsqueda.
   annotationList: [{ id: DocumentId; from: number; to: number }, AnnotationEntry[]];

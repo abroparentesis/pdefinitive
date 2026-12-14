@@ -1,0 +1,243 @@
+/**
+ * Ayudas de los tests de anotar (spec 002): la paleta, las pastillas, los píxeles de la pantalla y lo
+ * guardado leído con pdf.js. Las usan anotar.spec.ts y notas.spec.ts.
+ */
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Locator, Page } from '@playwright/test';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { KNOWN_LINE, TEXT_LINES } from '../../tools/generate-fixtures.mjs';
+import { FIXTURES, ROOT, dragAcross, expect, pdfPage, textRun, viewer, type HarnessWindow } from './base';
+
+export const TEXTO = join(FIXTURES, 'texto.pdf');
+export const ANOTADO = join(FIXTURES, 'anotado.pdf');
+export const A4 = { width: 595.28, height: 841.89 };
+export const PDFJS_FONTS = join(ROOT, 'node_modules', 'pdfjs-dist', 'standard_fonts') + '/';
+
+/** La paleta P2 (spec 002), en bytes y en el orden de las teclas 1 a 5: el oráculo, aparte de la app. */
+export const PALETTE = {
+  Amarillo: [255, 212, 0],
+  Verde: [142, 222, 107],
+  Azul: [92, 172, 255],
+  Rosa: [255, 143, 202],
+  Rojo: [229, 72, 77],
+} as const;
+export type ColorName = keyof typeof PALETTE;
+export const COLOR_NAMES = Object.keys(PALETTE) as ColorName[];
+
+export const LINE = (k: number) => TEXT_LINES[0][k][1];
+export type Box = { x: number; y: number; width: number; height: number };
+
+export const markBar = (page: Page) => page.getByRole('toolbar', { name: 'Marcar el texto seleccionado' });
+export const annotationBar = (page: Page) => page.getByRole('toolbar', { name: 'Anotación seleccionada' });
+export const outline = (page: Page) => page.locator('[data-selected-annotation]');
+export const entries = (page: Page) => page.locator('[data-annotation-list] [data-entry]');
+
+/** Selecciona una línea entera arrastrando el ratón sobre ella; aparece la pastilla. */
+export async function dragLine(page: Page, number: number, text: string): Promise<Locator> {
+  const line = textRun(page, number, text);
+  await expect(line).toHaveCount(1);
+  await line.scrollIntoViewIfNeeded();
+  await dragAcross(page, line, line);
+  await expect(markBar(page)).toBeVisible();
+  return line;
+}
+
+/** Selecciona el texto de un trozo de la capa de texto sin arrastrar (vista girada o a 300 %, donde
+ *  el trozo no está en horizontal o no cabe entero), con el foco en el documento. */
+export async function selectRun(page: Page, line: Locator): Promise<void> {
+  await viewer(page).focus();
+  await line.evaluate((span) => document.getSelection()!.selectAllChildren(span));
+  await expect(markBar(page)).toBeVisible();
+}
+
+/** Píxeles de una zona de la pantalla, tal como se ven. */
+export async function screenPixels(page: Page, box: Box): Promise<Uint8ClampedArray> {
+  const png = await page.screenshot({ clip: box, scale: 'css' });
+  const data = await page.evaluate(async (bytes) => {
+    const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/png' }));
+    const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+    const ctx = canvas.getContext('2d')!;
+    ctx.drawImage(bitmap, 0, 0);
+    return Array.from(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data);
+  }, Array.from(png));
+  return new Uint8ClampedArray(data);
+}
+
+/** Cuántos píxeles de la zona tienen ese color (± `tol` en cada canal) y qué parte son del total. */
+export async function colorIn(page: Page, box: Box, rgb: readonly number[], tol = 18) {
+  const px = await screenPixels(page, box);
+  let count = 0;
+  for (let i = 0; i < px.length; i += 4)
+    if (
+      Math.abs(px[i] - rgb[0]) <= tol &&
+      Math.abs(px[i + 1] - rgb[1]) <= tol &&
+      Math.abs(px[i + 2] - rgb[2]) <= tol
+    )
+      count++;
+  return { count, share: count / (px.length / 4) };
+}
+
+/** Qué parte de los píxeles de la zona cambió (más de 60 sumando los tres canales). */
+export function changed(before: Uint8ClampedArray, after: Uint8ClampedArray): number {
+  let n = 0;
+  for (let i = 0; i < before.length; i += 4) {
+    const d =
+      Math.abs(before[i] - after[i]) +
+      Math.abs(before[i + 1] - after[i + 1]) +
+      Math.abs(before[i + 2] - after[i + 2]);
+    if (d > 60) n++;
+  }
+  return n / (before.length / 4);
+}
+
+/** La caja de un elemento recortada a la zona visible del documento. */
+export async function visibleBox(page: Page, el: Locator): Promise<Box> {
+  const b = (await el.boundingBox())!;
+  const v = (await viewer(page).boundingBox())!;
+  const x = Math.max(b.x, v.x);
+  const y = Math.max(b.y, v.y);
+  const right = Math.min(b.x + b.width, v.x + v.width - 16);
+  const bottom = Math.min(b.y + b.height, v.y + v.height - 16);
+  return { x, y, width: right - x, height: bottom - y };
+}
+
+/** La caja de una línea ampliada por abajo, donde va el subrayado (por debajo de la base). */
+export const withDescent = (b: Box): Box => ({ x: b.x, y: b.y, width: b.width, height: b.height * 1.5 });
+
+export interface Saved {
+  subtype: string;
+  color: number[];
+  quadPoints: number[];
+  hasAppearance: boolean;
+  title: string;
+  contents: string;
+}
+
+/** Bytes del documento de la vista, guardado con el `save` de H0. */
+export async function savedBytes(page: Page): Promise<Uint8Array> {
+  const bytes = await page.evaluate(async () => {
+    const h = (window as unknown as HarnessWindow).__harness;
+    return Array.from(await h.engine.save(h.docId()!, { incremental: true }));
+  });
+  return new Uint8Array(bytes);
+}
+
+/** Las anotaciones visibles de cada página de lo guardado (sin `Popup` ni ocultas), leídas con pdf.js. */
+export async function savedAnnotations(page: Page, pages: number[] = [1]): Promise<Saved[][]> {
+  const task = getDocument({ data: await savedBytes(page), standardFontDataUrl: PDFJS_FONTS });
+  try {
+    const pdf = await task.promise;
+    const out: Saved[][] = [];
+    for (const n of pages) {
+      const list = await (await pdf.getPage(n)).getAnnotations();
+      out.push(
+        list
+          .filter((a) => a.subtype !== 'Popup' && !(a.annotationFlags & 2))
+          .map((a) => ({
+            subtype: a.subtype,
+            color: a.color ? Array.from(a.color as Uint8ClampedArray) : [],
+            quadPoints: a.quadPoints ? Array.from(a.quadPoints as Float32Array) : [],
+            hasAppearance: a.hasAppearance,
+            title: a.titleObj?.str ?? '',
+            contents: a.contentsObj?.str ?? '',
+          })),
+      );
+    }
+    return out;
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** Caja de la línea conocida según pdf.js en el fixture: izquierda, derecha y base, en puntos. */
+export async function knownLineBox() {
+  const task = getDocument({ data: new Uint8Array(readFileSync(TEXTO)), standardFontDataUrl: PDFJS_FONTS });
+  try {
+    const { items } = await (await (await task.promise).getPage(1)).getTextContent();
+    const item = items.find((i) => 'str' in i && i.str === KNOWN_LINE) as {
+      transform: number[];
+      width: number;
+    };
+    return { left: item.transform[4], right: item.transform[4] + item.width, baseline: item.transform[5] };
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** Un cuadrilátero de pdf.js como caja: izquierda, derecha, abajo y arriba. */
+export function quadBox(q: number[]) {
+  return {
+    left: Math.min(q[0], q[4]),
+    right: Math.max(q[2], q[6]),
+    bottom: Math.min(q[5], q[7]),
+    top: Math.max(q[1], q[3]),
+  };
+}
+
+export const history = (page: Page) =>
+  page.evaluate(() => (window as unknown as HarnessWindow).__harness.history());
+export const harnessAnnotations = (page: Page) =>
+  page.evaluate(() => (window as unknown as HarnessWindow).__harness.annotations());
+
+/** Pulsa en un punto de la página `number` (A4 sin girar), en puntos del PDF. */
+export async function clickAt(page: Page, number: number, x: number, y: number): Promise<void> {
+  const box = (await pdfPage(page, number).boundingBox())!;
+  const scale = box.width / A4.width;
+  await page.mouse.click(box.x + x * scale, box.y + (A4.height - y) * scale);
+}
+
+/** Abre el panel en la vista Anotaciones. */
+export async function openAnnotationsView(page: Page): Promise<void> {
+  await page.keyboard.press('F4');
+  await page.getByRole('radio', { name: 'Anotaciones' }).check();
+  await expect(page.locator('[data-annotation-list]')).toBeVisible();
+}
+
+// --- Notas (tramo 2) ---
+
+/** El editor de nota (spec 002, «Aspecto»): una tarjeta con «Nota · pág. n», el texto, la ayuda y «Listo». */
+export const noteEditor = (page: Page) => page.getByRole('dialog', { name: /^Nota · pág\. \d+$/ });
+export const noteField = (page: Page) => noteEditor(page).getByRole('textbox', { name: 'Texto de la nota' });
+
+/** Una anotación de lo guardado con lo que hace falta para las notas: también los `Popup`. */
+export interface SavedNote {
+  id: string;
+  subtype: string;
+  contents: string;
+  title: string;
+  color: number[];
+  rect: number[];
+  /** `/Popup` de la anotación y, en un `Popup`, el `/Rect` de su `/Parent`. */
+  popupRef: string | null;
+  parentRect: number[] | null;
+}
+
+/** Las anotaciones visibles de una página de lo guardado, con sus `Popup` (pdf.js los pone al final). */
+export async function savedNotes(page: Page, pageNumber = 1): Promise<SavedNote[]> {
+  const task = getDocument({ data: await savedBytes(page), standardFontDataUrl: PDFJS_FONTS });
+  try {
+    const list = await (await (await task.promise).getPage(pageNumber)).getAnnotations();
+    return list
+      .filter((a) => !(a.annotationFlags & 2))
+      .map((a) => ({
+        id: a.id,
+        subtype: a.subtype,
+        contents: a.contentsObj?.str ?? '',
+        title: a.titleObj?.str ?? '',
+        color: a.color ? Array.from(a.color as Uint8ClampedArray) : [],
+        rect: Array.from(a.rect as number[]),
+        popupRef: a.popupRef ?? null,
+        parentRect: a.parentRect ? Array.from(a.parentRect as number[]) : null,
+      }));
+  } finally {
+    await task.destroy();
+  }
+}
+
+/** Dos cajas de la pantalla no se tapan y están a `gap` px como mucho: la tarjeta, junto a su anotación. */
+export function beside(a: Box, b: Box, gap = 24): boolean {
+  const dx = Math.max(b.x - (a.x + a.width), a.x - (b.x + b.width));
+  const dy = Math.max(b.y - (a.y + a.height), a.y - (b.y + b.height));
+  return (dx >= 0 || dy >= 0) && Math.max(dx, dy) <= gap;
+}

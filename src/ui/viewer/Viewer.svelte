@@ -14,7 +14,7 @@
     type Size,
   } from '../../engine/engine';
   import { MARK_COLOR_NAMES, type MarkColor } from '../../platform/appdata';
-  import type { MarkRange, SelectedAnnotation } from '../annotations/state.svelte';
+  import type { MarkRange, NoteEditing, SelectedAnnotation } from '../annotations/state.svelte';
   import { t } from '../i18n/i18n.svelte';
   import type { KeyLabel } from '../shortcuts';
   import { MARK_COLORS, rgbOf } from '../theme/tokens';
@@ -31,6 +31,7 @@
     visiblePages,
     type Layout,
   } from './layout';
+  import NoteEditor from './NoteEditor.svelte';
   import Page from './Page.svelte';
   import { currentPixelRatio, watchPixelRatio } from './pixelRatio';
   import { rotateArea, rotatePoint } from './rotation';
@@ -78,6 +79,14 @@
     onselectannotation,
     onannotationcolor,
     ondeleteannotation,
+    noteEditor = null,
+    noteKeys = { apply: '', discard: '' },
+    mac = false,
+    placingNote = false,
+    onnote,
+    onannotationnote,
+    onnoteclose,
+    onplacenote,
   }: {
     engine: Engine;
     id: DocumentId;
@@ -117,6 +126,7 @@
       strikeOut: KeyLabel;
       colors: readonly KeyLabel[];
       deleteAnnotation: KeyLabel;
+      note: KeyLabel;
     };
     /** Resaltar, Subrayar o Tachar lo seleccionado: un rango por página. */
     onmark?: (subtype: MarkSubtype, ranges: MarkRange[]) => void;
@@ -127,6 +137,23 @@
     /** Un color de la pastilla de la anotación seleccionada. */
     onannotationcolor?: (color: MarkColor) => void;
     ondeleteannotation?: () => void;
+    /** El editor de nota abierto (spec 002, F-10), junto a la anotación seleccionada. */
+    noteEditor?: NoteEditing | null;
+    /** Atajos de la ayuda del editor («Ctrl+Intro», «Esc»). */
+    noteKeys?: { apply: string; discard: string };
+    /** En macOS, ⌘ hace de Ctrl (Ctrl+Intro del editor). */
+    mac?: boolean;
+    /** «Añadir nota» activo: cursor en cruz; un clic en una página coloca la nota. */
+    placingNote?: boolean;
+    /** «Nota» con texto seleccionado: el resaltado y su nota. */
+    onnote?: (ranges: MarkRange[]) => void;
+    /** «Nota» de la anotación seleccionada. */
+    onannotationnote?: () => void;
+    /** El editor se cierra: con lo escrito o, con `null`, descartado. */
+    onnoteclose?: (text: string | null) => void;
+    /** Coloca la nota suelta con su esquina superior izquierda en `at` (fracciones de la página mostrada
+     *  sin girar la vista). */
+    onplacenote?: (page: number, at: { x: number; y: number }) => void;
   } = $props();
 
   let container: HTMLDivElement;
@@ -389,6 +416,18 @@
     return true;
   }
 
+  /** «Nota» con texto seleccionado (pastilla o N): el resaltado y su nota. La selección se recoge. */
+  export function noteSelection(): boolean {
+    const range = selectionRange();
+    const ranges = range ? selectedRanges(range) : [];
+    if (ranges.length === 0 || !range) return false;
+    noteAnchor = range.getClientRects()[0] ?? range.getBoundingClientRect();
+    onnote?.(ranges);
+    document.getSelection()?.removeAllRanges();
+    selectionPill = null;
+    return true;
+  }
+
   function placeSelectionPill() {
     const range = selectionRange();
     if (!range || selectedText(range) === '') {
@@ -439,10 +478,134 @@
     void tick().then(placeAnnotationPill);
   });
 
+  // --- Notas (spec 002, F-10) ---
+
+  /** Lado de una nota suelta, en pt (como en el motor). */
+  const NOTE_PT = 20;
+  /** Ancho de la tarjeta del editor (maqueta) y su separación de la anotación. */
+  const EDITOR_WIDTH = 280;
+  const EDITOR_GAP = 12;
+  /** Dónde va el editor de nota, en px CSS desde la esquina del área, y su alto. */
+  let editorPlace = $state<{ left: number; top: number } | null>(null);
+  let editorHeight = $state(180);
+  /** Dónde va a estar la anotación que se está creando (la selección o el icono), en px de la
+   *  pantalla: el editor se abre a su lado sin esperar a su contorno. */
+  let noteAnchor: { left: number; top: number; right: number; bottom: number } | null = null;
+
+  /**
+   * El editor, junto a la anotación: a su derecha si cabe; si no, a su izquierda; si tampoco, debajo
+   * (o encima). Siempre dentro del área. Sin su contorno (la página aún no lo pinta), en el centro.
+   */
+  function placeNoteEditor() {
+    if (!noteEditor || !frame) {
+      editorPlace = null;
+      return;
+    }
+    const area = frame.getBoundingClientRect();
+    const width = Math.min(EDITOR_WIDTH, area.width - 16);
+    const clamp = (v: number, min: number, max: number) => Math.max(min, Math.min(max, v));
+    // El contorno, si es el de su anotación; mientras se crea, donde va a estar; si no, en el centro.
+    const own =
+      noteEditor.key !== null &&
+      selectedAnnotation?.key === noteEditor.key &&
+      selectedAnnotation.page === noteEditor.page;
+    const outline = own ? frame.querySelector<HTMLElement>('[data-selected-annotation]') : null;
+    const box = outline?.getBoundingClientRect() ?? (noteEditor.key === null ? noteAnchor : null);
+    if (!box) {
+      editorPlace = {
+        left: (area.width - width) / 2,
+        top: clamp(area.height / 3, 8, area.height - editorHeight - 8),
+      };
+      return;
+    }
+    const right = box.right - area.left + EDITOR_GAP;
+    const left = box.left - area.left - EDITOR_GAP - width;
+    let place: { left: number; top: number };
+    if (right + width <= area.width - 8) place = { left: right, top: box.top - area.top };
+    else if (left >= 8) place = { left, top: box.top - area.top };
+    else {
+      const below = box.bottom - area.top + EDITOR_GAP;
+      const above = box.top - area.top - EDITOR_GAP - editorHeight;
+      place = {
+        left: clamp(box.left - area.left, 8, area.width - width - 8),
+        top: below + editorHeight <= area.height - 8 || above < 8 ? below : above,
+      };
+    }
+    editorPlace = {
+      left: place.left,
+      top: clamp(place.top, 8, Math.max(8, area.height - editorHeight - 8)),
+    };
+  }
+
+  // El editor sigue a su anotación, como la pastilla.
+  $effect(() => {
+    void noteEditor;
+    void selectedAnnotation;
+    void layout;
+    void editorHeight;
+    void revisionOf(noteEditor?.page ?? -1);
+    void tick().then(placeNoteEditor);
+  });
+
+  const inverse = (r: Rotation) => ((360 - r) % 360) as Rotation;
+
+  /**
+   * La esquina superior izquierda de una nota suelta para un punto de la pantalla sobre una página: el
+   * icono, con su esquina superior izquierda en el punto tal como se ve (también con la vista girada) y
+   * dentro de la página, en fracciones de la página mostrada sin girar.
+   */
+  function noteCorner(index: number, box: DOMRect, x: number, y: number): { x: number; y: number } {
+    const size = rotatedSize(sizes[index], rotation);
+    const w = Math.min(1, NOTE_PT / size.width);
+    const h = Math.min(1, NOTE_PT / size.height);
+    const fx = Math.min(1 - w, Math.max(0, (x - box.left) / box.width));
+    const fy = Math.min(1 - h, Math.max(0, (y - box.top) / box.height));
+    noteAnchor = {
+      left: box.left + fx * box.width,
+      top: box.top + fy * box.height,
+      right: box.left + (fx + w) * box.width,
+      bottom: box.top + (fy + h) * box.height,
+    };
+    const area = rotateArea({ left: fx, top: fy, right: fx + w, bottom: fy + h }, inverse(rotation));
+    return { x: area.left, y: area.top };
+  }
+
+  /** Intro con «Añadir nota»: la nota, en el centro de la zona visible de la página actual. */
+  export function placeNoteInView(): boolean {
+    const pageEl = container?.querySelector<HTMLElement>(`[data-page="${current + 1}"]`);
+    if (!pageEl) return false;
+    const box = pageEl.getBoundingClientRect();
+    const view = container.getBoundingClientRect();
+    const left = Math.max(box.left, view.left);
+    const right = Math.min(box.right, view.left + container.clientWidth);
+    const top = Math.max(box.top, view.top);
+    const bottom = Math.min(box.bottom, view.top + container.clientHeight);
+    if (right <= left || bottom <= top) return false;
+    const size = rotatedSize(sizes[current], rotation);
+    const half = {
+      x: ((NOTE_PT / 2) * box.width) / size.width,
+      y: ((NOTE_PT / 2) * box.height) / size.height,
+    };
+    onplacenote?.(
+      current,
+      noteCorner(current, box, (left + right) / 2 - half.x, (top + bottom) / 2 - half.y),
+    );
+    return true;
+  }
+
   /** Un clic sobre una anotación editable la selecciona (spec 002, F-10); fuera de ellas, la
    *  deselecciona. Arrastrar para seleccionar texto no es un clic: la selección no está vacía. Los
    *  enlaces van primero. */
   function onClick(event: MouseEvent) {
+    if (placingNote) {
+      const pageEl =
+        event.target instanceof Element ? event.target.closest<HTMLElement>('[data-page]') : null;
+      if (!pageEl) return;
+      const index = Number(pageEl.dataset.page) - 1;
+      document.getSelection()?.removeAllRanges();
+      onplacenote?.(index, noteCorner(index, pageEl.getBoundingClientRect(), event.clientX, event.clientY));
+      return;
+    }
     const selection = document.getSelection();
     if (selection && !selection.isCollapsed) return;
     const target = event.target instanceof Element ? event.target : null;
@@ -475,6 +638,7 @@
   function onPageAnnotations(index: number, list: Annotation[]) {
     pageAnnotations.set(index, list);
     if (selectedAnnotation?.page === index) void tick().then(placeAnnotationPill);
+    if (noteEditor?.page === index) void tick().then(placeNoteEditor);
   }
 
   /** Lleva a la vista un punto de una página (la entrada de la vista Anotaciones), en fracciones de la
@@ -750,6 +914,7 @@
       scheduleTiles();
       if (selectionPill) placeSelectionPill(); // las pastillas siguen a la selección
       if (selectedAnnotation) placeAnnotationPill();
+      if (noteEditor) placeNoteEditor();
       if (pending || pendingPx || !started) return; // la vista va a otra posición: esta no cuenta
       if (moved) showPill = true;
       anchor = positionAt(layout, scrollTop);
@@ -792,6 +957,7 @@
     role="region"
     aria-label={t('viewer.label', { name })}
     data-rotation={rotation}
+    data-placing={placingNote ? '' : undefined}
     tabindex="0"
   >
     <div class="track" style:height="{layout.totalHeight}px" style:width="{layout.totalWidth}px">
@@ -881,6 +1047,26 @@
           <path d="M2 8h12" stroke="var(--pill-color)" stroke-width="1.8" />
         </svg>
       </button>
+      <button
+        type="button"
+        class="tool"
+        aria-label={t('marks.note')}
+        aria-keyshortcuts={markKeys?.note.aria}
+        title={t('marks.note') + keyHint(markKeys?.note)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => noteSelection()}
+      >
+        <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+          <path
+            d="M3.5 2.5h9a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H8.5l-3.5 3v-3H3.5A1.5 1.5 0 0 1 2 9.5V4a1.5 1.5 0 0 1 1.5-1.5z"
+            fill="var(--pill-color)"
+            fill-opacity="0.35"
+            stroke="currentColor"
+            stroke-width="1.2"
+            stroke-linejoin="round"
+          />
+        </svg>
+      </button>
       <span class="divider" aria-hidden="true"></span>
       <div class="swatches" role="group" aria-label={t('marks.colors')}>
         {#each MARK_COLOR_NAMES as name, k (name)}
@@ -921,10 +1107,10 @@
       </button>
     </div>
   {/if}
-  {#if annotationPill && selectedAnnotation}
+  {#if annotationPill && selectedAnnotation && !noteEditor}
     {@const current = colorName(selectedAnnotation.color)}
-    <!-- Pastilla de la anotación seleccionada (spec 002, «Aspecto»): colores | Borrar. Una nota suelta,
-         sin colores (llega en el tramo 2, con «Nota»). -->
+    <!-- Pastilla de la anotación seleccionada (spec 002, «Aspecto»): colores | Nota | Borrar. Una nota
+         suelta, sin colores. -->
     <div
       class="pill-bar"
       role="toolbar"
@@ -953,6 +1139,26 @@
       <button
         type="button"
         class="copy"
+        aria-keyshortcuts={markKeys?.note.aria}
+        title={t('annotation.note') + keyHint(markKeys?.note)}
+        onmousedown={(e) => e.preventDefault()}
+        onclick={() => onannotationnote?.()}
+      >
+        <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+          <path
+            d="M3.5 2.5h9a1.5 1.5 0 0 1 1.5 1.5v5.5a1.5 1.5 0 0 1-1.5 1.5H8.5l-3.5 3v-3H3.5A1.5 1.5 0 0 1 2 9.5V4a1.5 1.5 0 0 1 1.5-1.5z"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="1.3"
+            stroke-linejoin="round"
+          />
+        </svg>
+        <span>{t('annotation.note')}</span>
+      </button>
+      <span class="divider" aria-hidden="true"></span>
+      <button
+        type="button"
+        class="copy"
         aria-keyshortcuts={markKeys?.deleteAnnotation.aria}
         title={t('annotation.delete') + keyHint(markKeys?.deleteAnnotation)}
         onmousedown={(e) => e.preventDefault()}
@@ -971,8 +1177,28 @@
       </button>
     </div>
   {/if}
+  {#if noteEditor && editorPlace}
+    {#key noteEditor.serial}
+      <NoteEditor
+        page={noteEditor.page + 1}
+        color={noteEditor.subtype === 'Text' || !noteEditor.color
+          ? MARK_COLORS.yellow
+          : `rgb(${noteEditor.color.r}, ${noteEditor.color.g}, ${noteEditor.color.b})`}
+        text={noteEditor.text}
+        applyKey={noteKeys.apply}
+        discardKey={noteKeys.discard}
+        {mac}
+        left={editorPlace.left}
+        top={editorPlace.top}
+        onclose={(text) => onnoteclose?.(text)}
+        onheight={(h) => (editorHeight = h)}
+      />
+    {/key}
+  {/if}
   <!-- Anillo de foco del área de lectura: cuatro barras encima, fuera del área desplazable. -->
   <div class="ring" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
+  <!-- «Añadir nota» activo: el aviso para el lector de pantalla (el cursor en cruz lo ve el resto). -->
+  <div class="visually-hidden" role="status">{placingNote ? t('note.placing') : ''}</div>
   {#if showPill && scrolling}
     <div class="pill">{t('pill.page', { page: current + 1, count: sizes.length })}</div>
   {/if}
@@ -1035,6 +1261,26 @@
   .track {
     position: relative;
     min-width: 100%;
+  }
+  /* «Añadir nota»: cursor en cruz en todo el documento, también sobre el texto; los enlaces no se
+     siguen (el clic coloca la nota). */
+  .viewer[data-placing],
+  .viewer[data-placing] :global(*) {
+    cursor: crosshair;
+  }
+  .viewer[data-placing] :global(.link) {
+    pointer-events: none;
+  }
+  .visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
   /* «Página n de N» (spec, «Aspecto»): pastilla oscura translúcida, centrada abajo. */
   .pill {

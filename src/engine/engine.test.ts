@@ -244,7 +244,13 @@ describe('engine client', () => {
       color,
       chars: { start: 4, count: 9 },
     });
-    void engine.updateAnnotation(1, 2, 'nm:pdefinitive-x', color);
+    void engine.updateAnnotation(1, 2, 'nm:pdefinitive-x', { color, contents: 'Nota' });
+    void engine.createAnnotation(1, 3, {
+      subtype: 'Text',
+      name: 'pdefinitive-y',
+      at: { x: 0.5, y: 0.25 },
+      contents: '',
+    });
     void engine.setAnnotationHidden(1, 2, 'obj:12', true);
     await tick();
     const requests = workers[0].requests();
@@ -255,10 +261,18 @@ describe('engine client', () => {
         {
           id: 1,
           page: 2,
-          mark: { subtype: 'Underline', name: 'pdefinitive-x', color, chars: { start: 4, count: 9 } },
+          annotation: { subtype: 'Underline', name: 'pdefinitive-x', color, chars: { start: 4, count: 9 } },
         },
       ],
-      ['updateAnnotation', { id: 1, page: 2, key: 'nm:pdefinitive-x', color }],
+      ['updateAnnotation', { id: 1, page: 2, key: 'nm:pdefinitive-x', edit: { color, contents: 'Nota' } }],
+      [
+        'createAnnotation',
+        {
+          id: 1,
+          page: 3,
+          annotation: { subtype: 'Text', name: 'pdefinitive-y', at: { x: 0.5, y: 0.25 }, contents: '' },
+        },
+      ],
       ['setAnnotationHidden', { id: 1, page: 2, key: 'obj:12', hidden: true }],
     ]);
     controller.abort();

@@ -1,13 +1,20 @@
 # CA6 (spec 000): Tauri en Windows, macOS y Ubuntu; suite rápida y Playwright sobre el build web
 # en Ubuntu, en la imagen oficial de Playwright; artefactos con su SHA-256 (RNF-06). Los tests del
 # corpus se saltan: corpus/ no está en git.
+# macOS no corre en los pushes a una rama ni en los pull requests (decisión del arquitecto con el
+# mantenedor, 2026-12-14): en esta cuenta nunca recibía máquina y dejaba la CI en rojo. Corre a mano
+# (workflow_dispatch), con las etiquetas de versión (v*) y una vez a la semana (schedule).
 name: CI
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
   workflow_dispatch:
+  # Los lunes a las 06:00 UTC: la CI entera, con macOS.
+  schedule:
+    - cron: '0 6 * * 1'
 
 permissions:
   contents: read
@@ -81,14 +88,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: windows-latest
-            binary: pdefinitive.exe
-          - os: macos-latest
-            binary: pdefinitive
-          - os: ubuntu-24.04
-            binary: pdefinitive
+        os: [windows-latest, macos-14, ubuntu-24.04]
+        # Sin macOS en los pushes a una rama y en los pull requests (ver la cabecera). En los demás
+        # casos la exclusión nombra un sistema que no está en la lista y no quita nada. El binario no
+        # va en un `include` de la matriz: un `include` vuelve a añadir lo excluido.
+        exclude:
+          - os: ${{ (github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/v'))) && 'macos-14' || 'ninguno' }}
     runs-on: ${{ matrix.os }}
+    env:
+      BINARY: ${{ startsWith(matrix.os, 'windows') && 'pdefinitive.exe' || 'pdefinitive' }}
     steps:
       - uses: actions/checkout@v7
       - name: Dependencias de sistema (Linux)
@@ -112,12 +120,12 @@ jobs:
         shell: bash
         working-directory: src-tauri/target/release
         run: |
-          if command -v sha256sum > /dev/null; then sha256sum "${{ matrix.binary }}" > "${{ matrix.binary }}.sha256"
-          else shasum -a 256 "${{ matrix.binary }}" > "${{ matrix.binary }}.sha256"; fi
-          cat "${{ matrix.binary }}.sha256"
+          if command -v sha256sum > /dev/null; then sha256sum "$BINARY" > "$BINARY.sha256"
+          else shasum -a 256 "$BINARY" > "$BINARY.sha256"; fi
+          cat "$BINARY.sha256"
       - uses: actions/upload-artifact@v7
         with:
           name: pdefinitive-${{ runner.os }}
           path: |
-            src-tauri/target/release/${{ matrix.binary }}
-            src-tauri/target/release/${{ matrix.binary }}.sha256
+            src-tauri/target/release/${{ env.BINARY }}
+            src-tauri/target/release/${{ env.BINARY }}.sha256

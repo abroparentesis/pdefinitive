@@ -21,6 +21,7 @@
     canRedo = false,
     onundo,
     onredo,
+    onaddnote,
     onshow,
     onopen,
     onrecent,
@@ -43,13 +44,15 @@
     oninvert: () => void;
     /** Hay un documento abierto: la vista y cerrar pestaña se pueden usar. */
     canClose: boolean;
-    /** Atajos de Deshacer y Rehacer (spec 002, P1). */
-    editKeys: { undo: KeyLabel; redo: KeyLabel };
+    /** Atajos de Añadir nota, Deshacer y Rehacer (spec 002). */
+    editKeys: { addNote: KeyLabel; undo: KeyLabel; redo: KeyLabel };
     /** Hay algo que deshacer o rehacer en la pestaña activa: si no, la entrada va desactivada. */
     canUndo?: boolean;
     canRedo?: boolean;
     onundo: () => void;
     onredo: () => void;
+    /** «Añadir nota» (F-10): el siguiente clic en una página coloca una nota suelta. */
+    onaddnote: () => void;
     /** El menú se va a abrir: momento de refrescar los recientes. */
     onshow: () => void;
     onopen: () => void;
@@ -212,7 +215,16 @@
         {/if}
       </div>
       <div role="separator"></div>
-      <!-- Deshacer y Rehacer (spec 002, «Aspecto»); Añadir nota entra en este grupo en el tramo 2. -->
+      <!-- Añadir nota, Deshacer y Rehacer (spec 002, «Aspecto»). -->
+      <button
+        type="button"
+        role="menuitem"
+        aria-keyshortcuts={editKeys.addNote.aria}
+        disabled={!canClose}
+        onclick={() => run(onaddnote)}
+      >
+        <span>{t('menu.add_note')}</span><kbd>{editKeys.addNote.text}</kbd>
+      </button>
       <button
         type="button"
         role="menuitem"

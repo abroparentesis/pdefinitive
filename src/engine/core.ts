@@ -20,7 +20,8 @@ import {
   type DocumentId,
   type EditableSubtype,
   type LinkTarget,
-  type NewMark,
+  type AnnotationEdit,
+  type NewAnnotation,
   type OpenDocument,
   type OutlineItem,
   type PageLink,
@@ -42,6 +43,10 @@ const FPDF_REVERSE_BYTE_ORDER = 0x10; // pinta en RGBA en vez de BGRA
 const FPDF_INCREMENTAL = 1;
 const FPDF_NO_INCREMENTAL = 2;
 const FPDF_ANNOT_HIGHLIGHT = 9;
+const FPDF_ANNOT_POPUP = 16;
+const FPDF_ANNOT_APPEARANCEMODE_NORMAL = 0;
+// Icono de una Text en EPDFAnnot_SetName (0 Comment, 1 Key, 2 Note, 3 Help…): /Name /Comment.
+const TEXT_ICON_COMMENT = 0;
 const FPDFANNOT_COLORTYPE_COLOR = 0;
 const FPDF_ANNOT_FLAG_HIDDEN = 1 << 1;
 const FPDF_ANNOT_FLAG_PRINT = 1 << 2;
@@ -96,6 +101,55 @@ const SUBTYPES = [
 
 /** Tipos que se seleccionan, se editan y se listan (spec 002). */
 const EDITABLE: ReadonlySet<string> = new Set([...MARK_SUBTYPES, 'Text']);
+
+/** Nota suelta (spec 002, F-10): 20 × 20 pt (unos 26 px a 100 %), amarilla (el amarillo de P2). */
+const NOTE_SIZE = 20;
+const NOTE_COLOR: Rgb = { r: 255, g: 212, b: 0 };
+/** `Popup` de una nota, en pt, y su separación de la anotación. */
+const POPUP_SIZE = { width: 180, height: 120 };
+const POPUP_GAP = 4;
+
+/** Un rectángulo que llega de fuera (rehacer, D-02): números finitos y no vacío. */
+function checkedRect(rect: Rect): Rect {
+  const { left, top, right, bottom } = rect ?? ({} as Rect);
+  if (![left, top, right, bottom].every((v) => typeof v === 'number' && Number.isFinite(v)))
+    throw new EngineError('operation', 'Rectángulo de anotación no válido.');
+  if (!(right > left && top > bottom)) throw new EngineError('operation', 'Rectángulo de anotación vacío.');
+  return { left, top, right, bottom };
+}
+
+/** Flujo de la `/AP` de una nota suelta: un bocadillo amarillo de borde ocre con tres rayas, en las
+ *  coordenadas de su rectángulo (la `/BBox` que pone FPDFAnnot_SetAP). */
+export function bubbleAppearance(rect: Rect): string {
+  const n = (v: number) => String(Math.round(v * 1000) / 1000);
+  const sx = (rect.right - rect.left) / NOTE_SIZE;
+  const sy = (rect.top - rect.bottom) / NOTE_SIZE;
+  const p = (x: number, y: number) => `${n(rect.left + x * sx)} ${n(rect.bottom + y * sy)}`;
+  const k = 1.66; // curva de las esquinas redondeadas (radio 3)
+  const fill = [NOTE_COLOR.r, NOTE_COLOR.g, NOTE_COLOR.b].map((c) => n(c / 255)).join(' ');
+  return [
+    'q',
+    `${fill} rg 0.55 0.42 0 RG 0.8 w 1 j`,
+    `${p(4, 19)} m`,
+    `${p(16, 19)} l`,
+    `${p(16 + k, 19)} ${p(19, 16 + k)} ${p(19, 16)} c`,
+    `${p(19, 9)} l`,
+    `${p(19, 9 - k)} ${p(16 + k, 6)} ${p(16, 6)} c`,
+    `${p(10, 6)} l`,
+    `${p(5, 1.5)} l`,
+    `${p(6.5, 6)} l`,
+    `${p(4, 6)} l`,
+    `${p(4 - k, 6)} ${p(1, 9 - k)} ${p(1, 9)} c`,
+    `${p(1, 16)} l`,
+    `${p(1, 16 + k)} ${p(4 - k, 19)} ${p(4, 19)} c`,
+    'h B',
+    '0.35 0.27 0 RG 0.9 w 1 J',
+    `${p(5.5, 15)} m ${p(14.5, 15)} l S`,
+    `${p(5.5, 12.5)} m ${p(14.5, 12.5)} l S`,
+    `${p(5.5, 10)} m ${p(11.5, 10)} l S`,
+    'Q',
+  ].join('\n');
+}
 
 /** Fecha PDF (`/M`) en UTC: `D:AAAAMMDDHHmmSSZ`. */
 export function pdfDate(date: Date): string {
@@ -434,113 +488,297 @@ export class Core {
   }
 
   /**
-   * Crea una marca (spec 002, F-09) con su `/NM`: sobre un rango de caracteres (un cuadrilátero por
-   * tramo de línea) o sobre cuadriláteros ya calculados. `/C` con alfa 255 (`/CA` 1), marca `Print`,
-   * `/M` y la `/AP` que genera PDFium (la del resaltado multiplica). Sin `/T`: la app no sabe ni
-   * guarda quién es el usuario. Si algo falla, no queda nada en la página.
+   * Crea una marca (spec 002, F-09) o una nota suelta (F-10) con su `/NM`. Una marca va sobre un rango
+   * de caracteres (un cuadrilátero por tramo de línea) o sobre cuadriláteros ya calculados; una nota
+   * suelta, en un punto de la página mostrada o en un rectángulo ya calculado. Con texto de nota, este
+   * va en `/Contents` con un `Popup` enlazado. Marca `Print`, `/M` y su `/AP`. Sin `/T`: la app no sabe
+   * ni guarda quién es el usuario. Si algo falla, no queda nada en la página.
    */
-  createAnnotation(id: DocumentId, page: number, mark: NewMark): { key: AnnotationKey; quads: Rect[] } {
-    const subtype = SUBTYPES.indexOf(mark.subtype);
-    if (!MARK_SUBTYPES.includes(mark.subtype) || subtype < 0)
-      throw new EngineError('operation', `Tipo de marca desconocido: ${String(mark.subtype)}.`);
-    if (typeof mark.name !== 'string' || mark.name === '' || mark.name.length > MAX_NAME_LENGTH)
-      throw new EngineError('operation', 'Una marca necesita un /NM.');
-    this.checkColor(mark.color);
+  createAnnotation(
+    id: DocumentId,
+    page: number,
+    annotation: NewAnnotation,
+  ): { key: AnnotationKey; quads: Rect[] } {
+    const subtype = annotation?.subtype;
+    if (subtype !== 'Text' && !MARK_SUBTYPES.includes(subtype))
+      throw new EngineError('operation', `Tipo de anotación desconocido: ${String(subtype)}.`);
+    const { name } = annotation;
+    if (typeof name !== 'string' || name === '' || name.length > MAX_NAME_LENGTH)
+      throw new EngineError('operation', 'Una anotación nueva necesita un /NM.');
+    const contents = annotation.contents ?? '';
+    if (typeof contents !== 'string') throw new EngineError('operation', 'La nota tiene que ser un texto.');
+    if (annotation.subtype !== 'Text') this.checkColor(annotation.color);
     return this.withPage(id, page, (pagePtr) => {
-      if (this.findAnnot(pagePtr, `nm:${mark.name}`, false))
-        throw new EngineError('operation', `Ya hay una anotación con el /NM ${mark.name} en la página.`);
-      const quads = mark.quads ?? (mark.chars ? this.charQuads(pagePtr, mark.chars) : []);
-      if (quads.length === 0 || quads.length > MAX_QUADS_PER_MARK)
-        throw new EngineError('operation', 'Una marca necesita al menos un cuadrilátero.');
-      const annot = this.m.EPDFPage_CreateAnnot(pagePtr, subtype);
-      if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
-      const ptr = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
-      try {
-        this.check(
-          this.m.FPDFAnnot_SetColor(
-            annot,
-            FPDFANNOT_COLORTYPE_COLOR,
-            mark.color.r,
-            mark.color.g,
-            mark.color.b,
-            255,
-          ),
-        );
-        const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
-        for (const q of quads) {
-          // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
-          new Float32Array(this.heap().buffer, ptr, 8).set([
-            q.left,
-            q.top,
-            q.right,
-            q.top,
-            q.left,
-            q.bottom,
-            q.right,
-            q.bottom,
-          ]);
-          this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, ptr));
-          bounds.left = Math.min(bounds.left, q.left);
-          bounds.bottom = Math.min(bounds.bottom, q.bottom);
-          bounds.right = Math.max(bounds.right, q.right);
-          bounds.top = Math.max(bounds.top, q.top);
-        }
-        new Float32Array(this.heap().buffer, ptr, 4).set([
-          bounds.left,
-          bounds.top,
-          bounds.right,
-          bounds.bottom,
-        ]);
-        this.check(this.m.FPDFAnnot_SetRect(annot, ptr));
-        this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
-        this.setAnnotString(annot, 'NM', mark.name);
-        this.setAnnotString(annot, 'M', pdfDate(new Date()));
-        this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
-      } catch (error) {
-        const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, annot);
-        if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
-        throw error;
-      } finally {
-        this.free(ptr);
-        this.m.FPDFPage_CloseAnnot(annot);
+      const existing = this.findAnnot(pagePtr, `nm:${name}`, false);
+      if (existing) {
+        this.m.FPDFPage_CloseAnnot(existing);
+        throw new EngineError('operation', `Ya hay una anotación con el /NM ${name} en la página.`);
       }
-      return { key: `nm:${mark.name}`, quads };
+      const scratch = this.alloc(32); // FS_QUADPOINTSF: ocho float; también vale para FS_RECTF
+      try {
+        const quads =
+          annotation.subtype === 'Text'
+            ? [
+                annotation.rect
+                  ? checkedRect(annotation.rect)
+                  : this.noteRect(pagePtr, annotation.at, scratch),
+              ]
+            : (annotation.quads ?? (annotation.chars ? this.charQuads(pagePtr, annotation.chars) : []));
+        if (quads.length === 0 || quads.length > MAX_QUADS_PER_MARK)
+          throw new EngineError('operation', 'Una marca necesita al menos un cuadrilátero.');
+        const annot = this.m.EPDFPage_CreateAnnot(pagePtr, SUBTYPES.indexOf(annotation.subtype));
+        if (!annot) throw new EngineError('operation', 'PDFium no pudo crear la anotación.');
+        try {
+          if (annotation.subtype === 'Text') {
+            const [rect] = quads;
+            const { r, g, b } = NOTE_COLOR;
+            this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
+            this.setRect(annot, rect, scratch);
+            this.check(this.m.EPDFAnnot_SetName(annot, TEXT_ICON_COMMENT));
+          } else {
+            const { r, g, b } = annotation.color;
+            this.check(this.m.FPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, r, g, b, 255));
+            const bounds = { left: Infinity, bottom: Infinity, right: -Infinity, top: -Infinity };
+            for (const q of quads) {
+              // Orden de /QuadPoints que esperan los lectores: arriba-izq., arriba-der., abajo-izq., abajo-der.
+              new Float32Array(this.heap().buffer, scratch, 8).set([
+                q.left,
+                q.top,
+                q.right,
+                q.top,
+                q.left,
+                q.bottom,
+                q.right,
+                q.bottom,
+              ]);
+              this.check(this.m.FPDFAnnot_AppendAttachmentPoints(annot, scratch));
+              bounds.left = Math.min(bounds.left, q.left);
+              bounds.bottom = Math.min(bounds.bottom, q.bottom);
+              bounds.right = Math.max(bounds.right, q.right);
+              bounds.top = Math.max(bounds.top, q.top);
+            }
+            this.setRect(annot, bounds, scratch);
+          }
+          this.check(this.m.FPDFAnnot_SetFlags(annot, FPDF_ANNOT_FLAG_PRINT));
+          this.setAnnotString(annot, 'NM', name);
+          this.setAnnotString(annot, 'M', pdfDate(new Date()));
+          if (contents !== '') this.setAnnotString(annot, 'Contents', contents);
+          if (annotation.subtype === 'Text') this.setNoteAppearance(annot, quads[0]);
+          else this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+          // Una nota suelta lleva siempre su Popup; una marca, solo si tiene nota.
+          if (annotation.subtype === 'Text' || contents !== '') this.addPopup(pagePtr, annot, scratch);
+        } catch (error) {
+          this.discard(pagePtr, annot);
+          throw error;
+        } finally {
+          this.m.FPDFPage_CloseAnnot(annot);
+        }
+        return { key: `nm:${name}`, quads };
+      } finally {
+        this.free(scratch);
+      }
     });
   }
 
-  /** Cambia el color de una marca: `/C`, `/M` y su `/AP`, generada de nuevo (también la de una que
-   *  traía el fichero). Una nota suelta no cambia de color (spec 002, F-10). */
-  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, color: Rgb): void {
-    this.checkColor(color);
+  /**
+   * Cambia el color de una marca (`/C`) o el texto de una nota (`/Contents`), también de una que traía
+   * el fichero, con su `/M`. La nota de una marca lleva un `Popup` mientras tiene texto: vaciarla
+   * quita el `Popup` y deja la marca. Una marca genera de nuevo su `/AP`; el icono de una nota suelta
+   * no lleva el texto, y se queda como estaba (el de otro lector, también). Una nota suelta no cambia
+   * de color (spec 002, F-10).
+   */
+  updateAnnotation(id: DocumentId, page: number, key: AnnotationKey, edit: AnnotationEdit): void {
+    const { color, contents } = edit ?? {};
+    if (color === undefined && contents === undefined)
+      throw new EngineError('operation', 'No hay nada que cambiar en la anotación.');
+    if (color !== undefined) this.checkColor(color);
+    if (contents !== undefined && typeof contents !== 'string')
+      throw new EngineError('operation', 'La nota tiene que ser un texto.');
     this.withPage(id, page, (pagePtr) => {
       const annot = this.findAnnot(pagePtr, key, true);
+      const scratch = this.alloc(32);
       try {
         const subtype = subtypeName(this.m.FPDFAnnot_GetSubtype(annot));
-        if (!(MARK_SUBTYPES as readonly string[]).includes(subtype))
+        const mark = (MARK_SUBTYPES as readonly string[]).includes(subtype);
+        if (!mark && subtype !== 'Text')
+          throw new EngineError('operation', `Una anotación ${subtype} no se edita.`);
+        if (color !== undefined && !mark)
           throw new EngineError('operation', `El color de una anotación ${subtype} no se edita.`);
+        if (contents !== undefined) {
+          const popup = this.popupOf(annot);
+          if (!popup) {
+            if (contents !== '') this.addPopup(pagePtr, annot, scratch);
+          } else {
+            try {
+              if (contents === '' && mark) {
+                const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
+                this.check(this.m.EPDFAnnot_SetLinkedAnnot(annot, 'Popup', 0));
+                if (index >= 0) this.check(this.m.FPDFPage_RemoveAnnot(pagePtr, index));
+              }
+            } finally {
+              this.m.FPDFPage_CloseAnnot(popup);
+            }
+          }
+          this.setAnnotString(annot, 'Contents', contents);
+        }
         // FPDFAnnot_SetColor no vale con una /AP ya hecha; EPDFAnnot_SetColor sí, y deja /CA como esté.
-        this.check(this.m.EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b));
+        if (color !== undefined)
+          this.check(this.m.EPDFAnnot_SetColor(annot, FPDFANNOT_COLORTYPE_COLOR, color.r, color.g, color.b));
         this.setAnnotString(annot, 'M', pdfDate(new Date()));
-        this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+        if (mark) this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
+        else if (!this.m.EPDFAnnot_HasAppearanceStream(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL))
+          this.setNoteAppearance(annot, this.rectOf(annot, scratch));
       } finally {
+        this.free(scratch);
         this.m.FPDFPage_CloseAnnot(annot);
       }
     });
   }
 
-  /** Oculta o muestra una anotación (marca `Hidden`): el documento de la vista no borra nunca, así los
-   *  números de objeto no cambian y deshacer un borrado no crea nada (tasks.md). */
+  /** Oculta o muestra una anotación (marca `Hidden`) con su `Popup`: el documento de la vista no borra
+   *  nunca, así los números de objeto no cambian y deshacer un borrado no crea nada (tasks.md). */
   setAnnotationHidden(id: DocumentId, page: number, key: AnnotationKey, hidden: boolean): void {
     this.withPage(id, page, (pagePtr) => {
       const annot = this.findAnnot(pagePtr, key, true);
       try {
-        const flags = this.m.FPDFAnnot_GetFlags(annot);
-        const next = hidden ? flags | FPDF_ANNOT_FLAG_HIDDEN : flags & ~FPDF_ANNOT_FLAG_HIDDEN;
-        if (next !== flags) this.check(this.m.FPDFAnnot_SetFlags(annot, next));
+        this.setHidden(annot, hidden);
+        const popup = this.popupOf(annot);
+        if (popup) {
+          try {
+            this.setHidden(popup, hidden);
+          } finally {
+            this.m.FPDFPage_CloseAnnot(popup);
+          }
+        }
       } finally {
         this.m.FPDFPage_CloseAnnot(annot);
       }
     });
+  }
+
+  private setHidden(annot: number, hidden: boolean): void {
+    const flags = this.m.FPDFAnnot_GetFlags(annot);
+    const next = hidden ? flags | FPDF_ANNOT_FLAG_HIDDEN : flags & ~FPDF_ANNOT_FLAG_HIDDEN;
+    if (next !== flags) this.check(this.m.FPDFAnnot_SetFlags(annot, next));
+  }
+
+  /** El `Popup` de una anotación (hay que cerrarlo), o 0. */
+  private popupOf(annot: number): number {
+    const popup = this.m.FPDFAnnot_GetLinkedAnnot(annot, 'Popup');
+    if (popup && this.m.FPDFAnnot_GetSubtype(popup) !== FPDF_ANNOT_POPUP) {
+      this.m.FPDFPage_CloseAnnot(popup);
+      return 0;
+    }
+    return popup;
+  }
+
+  /**
+   * Un `Popup` cerrado para la nota de `annot`, enlazado en los dos sentidos (`/Popup` y `/Parent`): a
+   * su derecha y a su altura, lo que deje la página. Sin `/T`, como su anotación. `scratch`: 16 bytes.
+   */
+  private addPopup(pagePtr: number, annot: number, scratch: number): void {
+    const parent = this.rectOf(annot, scratch);
+    if (!this.m.FPDF_GetPageBoundingBox(pagePtr, scratch))
+      throw new EngineError('operation', 'PDFium no dio la caja de la página.');
+    const [l, t, r, b] = new Float32Array(this.heap().buffer, scratch, 4);
+    const box = { left: Math.min(l, r), right: Math.max(l, r), bottom: Math.min(t, b), top: Math.max(t, b) };
+    const left = Math.max(box.left, Math.min(parent.right + POPUP_GAP, box.right - POPUP_SIZE.width));
+    const top = Math.min(box.top, Math.max(parent.top, box.bottom + POPUP_SIZE.height));
+    const popup = this.m.EPDFPage_CreateAnnot(pagePtr, FPDF_ANNOT_POPUP);
+    if (!popup) throw new EngineError('operation', 'PDFium no pudo crear el Popup de la nota.');
+    try {
+      this.setRect(
+        popup,
+        { left, top, right: left + POPUP_SIZE.width, bottom: top - POPUP_SIZE.height },
+        scratch,
+      );
+      this.check(this.m.EPDFAnnot_SetLinkedAnnot(annot, 'Popup', popup));
+      this.check(this.m.EPDFAnnot_SetLinkedAnnot(popup, 'Parent', annot));
+    } catch (error) {
+      this.m.EPDFAnnot_SetLinkedAnnot(annot, 'Popup', 0);
+      const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
+      if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
+      throw error;
+    } finally {
+      this.m.FPDFPage_CloseAnnot(popup);
+    }
+  }
+
+  /** Quita de la página una anotación que no llegó a crearse entera, con su `Popup` si lo tiene. */
+  private discard(pagePtr: number, annot: number): void {
+    const popup = this.popupOf(annot);
+    if (popup) {
+      const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, popup);
+      if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
+      this.m.FPDFPage_CloseAnnot(popup);
+    }
+    const index = this.m.FPDFPage_GetAnnotIndex(pagePtr, annot);
+    if (index >= 0) this.m.FPDFPage_RemoveAnnot(pagePtr, index);
+  }
+
+  /**
+   * Rectángulo de una nota suelta, en el espacio de usuario: 20 × 20 pt con su esquina superior
+   * izquierda en `at` (fracciones de la página mostrada, con su /Rotate), metido en la página.
+   * `scratch`: 16 bytes.
+   */
+  private noteRect(pagePtr: number, at: { x: number; y: number } | undefined, scratch: number): Rect {
+    const inside = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 1;
+    if (!at || !inside(at.x) || !inside(at.y))
+      throw new EngineError('operation', 'Una nota suelta necesita un punto de la página.');
+    const width = this.m.FPDF_GetPageWidthF(pagePtr);
+    const height = this.m.FPDF_GetPageHeightF(pagePtr);
+    const x = Math.min(at.x, Math.max(0, 1 - NOTE_SIZE / width));
+    const y = Math.min(at.y, Math.max(0, 1 - NOTE_SIZE / height));
+    const user = (fx: number, fy: number): [number, number] => {
+      const ok = this.m.FPDF_DeviceToPage(
+        pagePtr,
+        0,
+        0,
+        LOCATE_UNITS,
+        LOCATE_UNITS,
+        0,
+        Math.round(fx * LOCATE_UNITS),
+        Math.round(fy * LOCATE_UNITS),
+        scratch,
+        scratch + 8,
+      );
+      if (!ok) throw new EngineError('operation', 'PDFium no pudo llevar el punto a la página.');
+      const [px, py] = new Float64Array(this.heap().buffer, scratch, 2);
+      return [px, py];
+    };
+    // Dos esquinas opuestas del icono en la página mostrada; con /Rotate, cualquiera puede quedar a la
+    // izquierda o abajo en el espacio de usuario.
+    const [ax, ay] = user(x, y);
+    const [bx, by] = user(x + NOTE_SIZE / width, y + NOTE_SIZE / height);
+    const round = (v: number) => Math.round(v * 100) / 100;
+    const left = round(Math.min(ax, bx));
+    const bottom = round(Math.min(ay, by));
+    return { left, bottom, right: left + NOTE_SIZE, top: bottom + NOTE_SIZE };
+  }
+
+  /** `/AP` de una nota suelta: un bocadillo amarillo con tres rayas, en su rectángulo. La que genera
+   *  PDFium para una `Text` es un cuadrado. */
+  private setNoteAppearance(annot: number, rect: Rect): void {
+    const ptr = this.wide(bubbleAppearance(rect));
+    try {
+      this.check(this.m.FPDFAnnot_SetAP(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL, ptr));
+    } finally {
+      this.free(ptr);
+    }
+  }
+
+  /** `/Rect` de una anotación, ordenado. `scratch`: 16 bytes. */
+  private rectOf(annot: number, scratch: number): Rect {
+    if (!this.m.FPDFAnnot_GetRect(annot, scratch))
+      throw new EngineError('operation', 'PDFium no dio el rectángulo de la anotación.');
+    const [l, t, r, b] = new Float32Array(this.heap().buffer, scratch, 4);
+    return { left: Math.min(l, r), right: Math.max(l, r), bottom: Math.min(t, b), top: Math.max(t, b) };
+  }
+
+  /** `scratch`: 16 bytes. */
+  private setRect(annot: number, rect: Rect, scratch: number): void {
+    new Float32Array(this.heap().buffer, scratch, 4).set([rect.left, rect.top, rect.right, rect.bottom]);
+    this.check(this.m.FPDFAnnot_SetRect(annot, scratch));
   }
 
   /**

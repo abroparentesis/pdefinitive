@@ -81,9 +81,9 @@ export const H2_ACTIONS: readonly Action[] = [
   'deleteAnnotation',
   'addNote',
 ];
-/** Las de H2 que aún no hacen nada: Nota y Añadir nota llegan en el tramo 2; Guardar y Guardar como…,
- *  en el 3. Cada tramo quita de aquí las suyas. */
-export const H2_PENDING: readonly Action[] = ['note', 'addNote', 'save', 'saveAs'];
+/** Las de H2 que aún no hacen nada: Guardar y Guardar como… llegan en el tramo 3, que las quita de
+ *  aquí. */
+export const H2_PENDING: readonly Action[] = ['save', 'saveAs'];
 
 /** Abre un PDF por el diálogo: con Ctrl+O (por defecto), con el botón de la pantalla vacía o desde
  *  el menú. */

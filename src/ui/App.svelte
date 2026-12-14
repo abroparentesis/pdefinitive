@@ -24,7 +24,7 @@
   } from '../platform/appdata';
   import { externalUrl } from '../platform/external';
   import { ReadError, type OpenedFile, type Platform, type RecentFile } from '../platform/platform';
-  import { TabAnnotations, type MarkRange } from './annotations/state.svelte';
+  import { NOTE_RGB, TabAnnotations, type MarkRange } from './annotations/state.svelte';
   import EmptyScreen from './EmptyScreen.svelte';
   import GoToDialog from './GoToDialog.svelte';
   import { i18n, t, type Values } from './i18n/i18n.svelte';
@@ -37,7 +37,7 @@
   import SearchBox from './search/SearchBox.svelte';
   import { stepMatch } from './search/search';
   import { TabSearch } from './search/state.svelte';
-  import { MARK_ACTIONS, isMac, keyLabel, matchShortcut, type Where } from './shortcuts';
+  import { MARK_ACTIONS, formatCombo, isMac, keyLabel, matchShortcut, type Where } from './shortcuts';
   import {
     EMPTY_TABS,
     activateTab,
@@ -152,6 +152,7 @@
     invert: keyLabel('invertPages', platform.kind, i18n.locale, { mac }),
   });
   const editKeys = $derived({
+    addNote: keyLabel('addNote', platform.kind, i18n.locale, { mac }),
     undo: keyLabel('undo', platform.kind, i18n.locale, { mac }),
     redo: keyLabel('redo', platform.kind, i18n.locale, { mac }),
   });
@@ -161,6 +162,12 @@
     strikeOut: keyLabel('strikeOut', platform.kind, i18n.locale, { mac }),
     colors: MARK_ACTIONS.map((a) => keyLabel(a, platform.kind, i18n.locale, { mac })),
     deleteAnnotation: keyLabel('deleteAnnotation', platform.kind, i18n.locale, { mac }),
+    note: keyLabel('note', platform.kind, i18n.locale, { mac }),
+  });
+  /** Teclas locales del editor de nota, fuera de la tabla (tasks.md, «Atajos»): Ctrl+Intro y Esc. */
+  const noteKeys = $derived({
+    apply: formatCombo({ key: 'enter', ctrl: true }, i18n.locale, { mac }),
+    discard: formatCombo({ key: 'escape' }, i18n.locale, { mac }),
   });
 
   $effect(() => {
@@ -626,12 +633,39 @@
     else annotate(tab.annotations.setColor(markRgb(name)));
   }
 
-  /** Un clic fuera del documento, de sus pastillas y de la vista Anotaciones deselecciona la
-   *  anotación (F-10). Los de dentro del documento los resuelve el visor. */
+  // --- Notas (spec 002, tramo 2) ---
+
+  /** «Nota» con texto seleccionado: crea el resaltado con el color elegido y abre su nota enseguida
+   *  (F-10). Si la selección cruza páginas, la nota va en el de la primera. */
+  function noteSelection(tab: Tab, ranges: MarkRange[]): void {
+    const color = markRgb(settings.markColor);
+    const creating = tab.annotations.mark('Highlight', ranges, color).then((list) => list[0]);
+    tab.annotations.editCreating(ranges[0].page, 'Highlight', color, creating);
+    annotate(creating);
+  }
+
+  /** «Añadir nota» (menú o Mayús+N): el siguiente clic en una página, o Intro, coloca la nota. */
+  function startPlacingNote(): void {
+    const tab = active?.status === 'open' ? active : null;
+    if (!tab) return;
+    tab.annotations.select(null);
+    tab.annotations.placing = true;
+    viewer?.focus();
+  }
+
+  /** Coloca la nota suelta y abre su editor enseguida. */
+  function placeNote(tab: Tab, page: number, at: { x: number; y: number }): void {
+    const creating = tab.annotations.addNote(page, at);
+    tab.annotations.editCreating(page, 'Text', NOTE_RGB, creating);
+    annotate(creating);
+  }
+
+  /** Un clic fuera del documento, de sus pastillas, del editor de nota y de la vista Anotaciones
+   *  deselecciona la anotación (F-10). Los de dentro del documento los resuelve el visor. */
   function onWindowPointerDown(event: PointerEvent): void {
     const target = event.target instanceof Element ? event.target : null;
     if (!active?.annotations.selected || !target) return;
-    if (target.closest('.viewer, .pill-bar, [data-annotation-list], .menu-root')) return;
+    if (target.closest('.viewer, .pill-bar, .note-editor, [data-annotation-list], .menu-root')) return;
     active.annotations.select(null);
   }
 
@@ -652,6 +686,19 @@
     const target = event.target instanceof Element ? event.target : null;
     const where = whereOf(target);
     const tab = active?.status === 'open' ? active : null;
+    // «Añadir nota» activo: Esc lo cancela; Intro coloca la nota en el centro de la zona visible.
+    if (tab?.annotations.placing && where !== 'search' && where !== 'field') {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        tab.annotations.placing = false;
+        return;
+      }
+      if (event.key === 'Enter' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey) {
+        event.preventDefault();
+        viewer?.placeNoteInView();
+        return;
+      }
+    }
     // Esc deselecciona la anotación (F-10); en un campo, el campo manda.
     if (event.key === 'Escape' && tab?.annotations.selected && where !== 'search' && where !== 'field') {
       event.preventDefault();
@@ -757,6 +804,16 @@
         if (!tab) break;
         event.preventDefault();
         annotate(tab.annotations.remove());
+        break;
+      // N: con texto seleccionado, el resaltado y su nota; con una anotación seleccionada, su nota.
+      case 'note':
+        if (!tab) break;
+        event.preventDefault();
+        if (!(textSelected && viewer?.noteSelection())) annotate(tab.annotations.editSelected());
+        break;
+      case 'addNote':
+        event.preventDefault();
+        startPlacingNote();
         break;
     }
   }
@@ -949,6 +1006,7 @@
       canRedo={active?.status === 'open' && active.annotations.canRedo}
       onundo={() => void undoRedo('undo')}
       onredo={() => void undoRedo('redo')}
+      onaddnote={startPlacingNote}
       onshow={refreshRecents}
       onopen={openDialog}
       onrecent={openRecent}
@@ -1024,6 +1082,14 @@
           onselectannotation={(annotation) => tab.annotations.select(annotation)}
           onannotationcolor={(name) => annotate(tab.annotations.setColor(markRgb(name)))}
           ondeleteannotation={() => annotate(tab.annotations.remove())}
+          noteEditor={tab.annotations.editing}
+          {noteKeys}
+          {mac}
+          placingNote={tab.annotations.placing}
+          onnote={(ranges) => noteSelection(tab, ranges)}
+          onannotationnote={() => annotate(tab.annotations.editSelected())}
+          onnoteclose={(text) => annotate(tab.annotations.closeNote(text))}
+          onplacenote={(page, at) => placeNote(tab, page, at)}
         />
       {/key}
     {:else}

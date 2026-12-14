@@ -666,7 +666,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     // Debajo de la «E» inicial, sin glifo: el color de la marca, tal cual (multiplicar sobre blanco).
     const [x, y] = [quads[0].left + 2, quads[0].bottom + 1];
     expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.yellow));
-    core.updateAnnotation(id, 0, key, rgb(MARK.blue));
+    core.updateAnnotation(id, 0, key, { color: rgb(MARK.blue) });
     expect(pixelAt(id, x, y)).toEqual(bytesOf(MARK.blue));
     expect(core.annotations(id, 0).find((a) => a.key === key)!.color).toEqual(rgb(MARK.blue));
     const saved = core.save(id, true);
@@ -717,7 +717,7 @@ describe('marks in the engine (spec 002, T-04)', () => {
     expect(highlight.areas).toHaveLength(1);
     expect(core.annotations(first.id, 1)[0].contents).toBe(ANNOTATED.note);
     // La del número de objeto se edita y se oculta igual.
-    core.updateAnnotation(first.id, 0, strikeOut.key!, rgb(MARK.green));
+    core.updateAnnotation(first.id, 0, strikeOut.key!, { color: rgb(MARK.green) });
     expect(core.annotations(first.id, 0)[2].color).toEqual(rgb(MARK.green));
     core.setAnnotationHidden(first.id, 0, strikeOut.key!, true);
     expect(core.annotations(first.id, 0).map((a) => a.subtype)).toEqual([
@@ -757,6 +757,244 @@ describe('marks in the engine (spec 002, T-04)', () => {
       ),
     ).toBe('operation');
     expect(core.annotations(id, 0)).toEqual([]);
+    core.close(id);
+  });
+
+  // --- Notas (T-11) ---
+
+  const NOTE = 'Nota del resaltado: ñ, € y 😀';
+  const PAGE = { width: 595.28, height: 841.89 };
+  /** Lo que añade un guardado incremental a los bytes originales. */
+  const appended = (saved: Uint8Array, original: Uint8Array) => latin1(saved.subarray(original.length));
+  /** Las que se ven: pdf.js da también las ocultas, con la marca Hidden (2). */
+  const visible = async (bytes: Uint8Array, pageNumber: number) =>
+    (await readWithPdfjs(bytes, pageNumber)).filter((a) => (a.annotationFlags & 2) === 0);
+  /** Una clave /T (autor) con su cadena. */
+  const AUTHOR = /\/T\s*[(<]/;
+  /** El último objeto de ese tipo de anotación en los bytes: su /AP normal y su /M. */
+  function lastAnnotObject(bytes: Uint8Array, subtype: string) {
+    const objects = [...latin1(bytes).matchAll(/\d+ 0 obj\s*(<<[\s\S]*?)endobj/g)].map((m) => m[1]);
+    const dict = objects.filter((o) => new RegExp(`/Subtype\\s*/${subtype}\\b`).test(o)).at(-1) ?? '';
+    return { ap: /\/AP\s*<<\s*\/N\s+(\d+ \d+) R/.exec(dict)?.[1], date: /\/M\s*\(([^)]*)\)/.exec(dict)?.[1] };
+  }
+  function knownChars(id: number) {
+    const known = core.textRuns(id, 0).find((r) => r.text === KNOWN_LINE)!;
+    return { start: known.start, count: known.count };
+  }
+
+  test('a highlight with a note: /Contents and a closed Popup linked both ways, inside the page; no /T in either', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const { key } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.yellow),
+      chars: knownChars(id),
+      contents: NOTE,
+    });
+    // El Popup es parte de su anotación: la vista no lo da aparte.
+    expect(core.annotations(id, 0).map((a) => [a.key, a.subtype, a.contents])).toEqual([
+      [key, 'Highlight', NOTE],
+    ]);
+    const saved = core.save(id, true);
+    core.close(id);
+    const [highlight, popup, ...rest] = await readWithPdfjs(saved, 1);
+    expect(rest).toEqual([]);
+    expect([highlight.subtype, popup.subtype]).toEqual(['Highlight', 'Popup']);
+    expect(highlight.contentsObj.str).toBe(NOTE);
+    expect(highlight.popupRef).toBe(popup.id); // /Popup
+    expect(popup.parentRect).toEqual(highlight.rect); // /Parent
+    expect(popup.open).toBe(false);
+    const [left, bottom, right, top] = popup.rect;
+    const edge = 0.01; // la caja de la página, en float
+    expect(left >= -edge && bottom >= -edge && right <= PAGE.width + edge && top <= PAGE.height + edge).toBe(
+      true,
+    );
+    expect(left).toBeGreaterThan(highlight.rect[0]); // a su derecha, lo que deje la página
+    for (const a of [highlight, popup]) expect(a.titleObj.str, a.subtype).toBe('');
+    expect(appended(saved, original)).not.toMatch(AUTHOR);
+  });
+
+  test('deleting the note leaves the highlight without /Contents or Popup; hiding the highlight hides its Popup too', async () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const { key } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.green),
+      chars: knownChars(id),
+      contents: NOTE,
+    });
+    core.updateAnnotation(id, 0, key, { contents: '' });
+    expect(core.annotations(id, 0).map((a) => a.contents)).toEqual(['']);
+    const [annot, ...others] = await visible(core.save(id, true), 1);
+    expect(others).toEqual([]);
+    expect(annot.subtype).toBe('Highlight');
+    expect(annot.contentsObj.str).toBe('');
+    expect(annot.popupRef ?? null).toBeNull();
+    expect([...annot.color]).toEqual(bytesOf(MARK.green));
+    // Con nota otra vez, borrar el resaltado (ocultarlo) oculta también su Popup, y mostrarlo lo trae.
+    core.updateAnnotation(id, 0, key, { contents: 'Otra' });
+    expect((await visible(core.save(id, true), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
+    core.setAnnotationHidden(id, 0, key, true);
+    expect(await visible(core.save(id, true), 1)).toEqual([]);
+    core.setAnnotationHidden(id, 0, key, false);
+    expect((await visible(core.save(id, true), 1)).map((a) => a.subtype)).toEqual(['Highlight', 'Popup']);
+    core.close(id);
+  });
+
+  test('a loose note: Text at the point (±2 pt), /Name /Comment, yellow /C, a bubble /AP that paints, its Popup; no /T', async () => {
+    const original = readFixture('texto.pdf');
+    const { id } = core.open(original);
+    const [x, y] = [450, 300]; // esquina superior izquierda, donde no hay texto
+    // Dentro del cuerpo del bocadillo, lejos de su borde y de sus rayas.
+    const inside: [number, number] = [x + 3, y - 12];
+    expect(pixelAt(id, ...inside)).toEqual([255, 255, 255]);
+    const at = { x: x / PAGE.width, y: 1 - y / PAGE.height };
+    const { key, quads } = core.createAnnotation(id, 0, {
+      subtype: 'Text',
+      name: newName(),
+      at,
+      contents: NOTE,
+    });
+    expect(quads).toHaveLength(1);
+    const [note] = core.annotations(id, 0);
+    expect(note).toMatchObject({
+      key,
+      subtype: 'Text',
+      editable: true,
+      contents: NOTE,
+      color: rgb(MARK.yellow),
+    });
+    expect(Math.abs(note.areas[0].left - at.x) * PAGE.width).toBeLessThanOrEqual(2);
+    expect(Math.abs(note.areas[0].top - at.y) * PAGE.height).toBeLessThanOrEqual(2);
+    expect(pixelAt(id, ...inside)).toEqual(bytesOf(MARK.yellow));
+    // Lo que dio la operación vale para crearla otra vez igual (rehacer, D-02).
+    const again = core.createAnnotation(id, 0, { subtype: 'Text', name: newName(), rect: quads[0] });
+    expect(again.quads).toEqual(quads);
+    core.setAnnotationHidden(id, 0, again.key, true);
+    const saved = core.save(id, true);
+    core.close(id);
+
+    const [text, popup, ...rest] = await visible(saved, 1);
+    expect(rest).toEqual([]);
+    expect([text.subtype, popup.subtype]).toEqual(['Text', 'Popup']);
+    const [left, bottom, right, top] = text.rect;
+    expect(Math.abs(left - x)).toBeLessThanOrEqual(2);
+    expect(Math.abs(top - y)).toBeLessThanOrEqual(2);
+    expect(right - left).toBeCloseTo(20, 3);
+    expect(top - bottom).toBeCloseTo(20, 3);
+    expect([...text.color]).toEqual(bytesOf(MARK.yellow));
+    expect(text.hasAppearance).toBe(true);
+    expect(text.contentsObj.str).toBe(NOTE);
+    expect(text.popupRef).toBe(popup.id);
+    expect(popup.parentRect).toEqual(text.rect);
+    expect(popup.open).toBe(false);
+    for (const a of [text, popup]) expect(a.titleObj.str, a.subtype).toBe('');
+    const added = appended(saved, original);
+    expect(added).toMatch(/\/Name\s*\/Comment/);
+    expect(added).not.toMatch(AUTHOR);
+  });
+
+  test('editing the text changes /Contents and /M and generates the highlight /AP again; the loose note keeps its bubble', async () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const mark = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.pink),
+      chars: knownChars(id),
+      contents: 'Primera',
+    });
+    const [x, y] = [450, 300];
+    const note = core.createAnnotation(id, 0, {
+      subtype: 'Text',
+      name: newName(),
+      at: { x: x / PAGE.width, y: 1 - y / PAGE.height },
+      contents: 'Suelta',
+    });
+    const before = core.save(id, true);
+    core.updateAnnotation(id, 0, mark.key, { contents: 'Segunda' });
+    core.updateAnnotation(id, 0, note.key, { contents: 'Suelta, editada' });
+    expect(core.annotations(id, 0).map((a) => a.contents)).toEqual(['Segunda', 'Suelta, editada']);
+    expect(pixelAt(id, x + 3, y - 12)).toEqual(bytesOf(MARK.yellow));
+    expect(pixelAt(id, mark.quads[0].left + 2, mark.quads[0].bottom + 1)).toEqual(bytesOf(MARK.pink));
+    const after = core.save(id, true);
+    core.close(id);
+    const [first, second] = [lastAnnotObject(before, 'Highlight'), lastAnnotObject(after, 'Highlight')];
+    expect(first.ap).toBeDefined();
+    expect(second.ap).toBeDefined();
+    expect(second.ap).not.toBe(first.ap);
+    expect(second.date).toMatch(/^D:\d{14}/);
+    const annots = await readWithPdfjs(after, 1);
+    expect(annots.map((a) => [a.subtype, a.contentsObj.str])).toEqual([
+      // pdf.js pone los Popup al final.
+      ['Highlight', 'Segunda'],
+      ['Text', 'Suelta, editada'],
+      ['Popup', 'Segunda'],
+      ['Popup', 'Suelta, editada'],
+    ]);
+  });
+
+  test('anotado.pdf: the other reader’s note is edited keeping its icon and Popup; its highlight gets a note; a note has no color to edit', async () => {
+    const original = readFixture('anotado.pdf');
+    const { id } = core.open(original);
+    const [highlight] = core.annotations(id, 0);
+    const [note] = core.annotations(id, 1);
+    const icon = core.render(id, 1, 1).pixels.slice();
+    core.updateAnnotation(id, 1, note.key!, { contents: 'Respuesta' });
+    expect(core.render(id, 1, 1).pixels).toEqual(icon);
+    core.updateAnnotation(id, 0, highlight.key!, { contents: 'Nota nueva' });
+    expect(codeOf(() => core.updateAnnotation(id, 1, note.key!, { color: rgb(MARK.red) }))).toBe('operation');
+    const saved = core.save(id, true);
+    core.close(id);
+
+    const [text, textPopup, ...rest] = await readWithPdfjs(saved, 2);
+    expect(rest).toEqual([]);
+    expect(text.contentsObj.str).toBe('Respuesta');
+    expect(text.popupRef).toBe(textPopup.id);
+    expect(textPopup.parentRect).toEqual(text.rect);
+    const page1 = await readWithPdfjs(saved, 1);
+    const marked = page1.find((a) => a.subtype === 'Highlight')!;
+    const popup = page1.find((a) => a.subtype === 'Popup')!;
+    expect(marked.contentsObj.str).toBe('Nota nueva');
+    expect(marked.popupRef).toBe(popup.id);
+    expect(popup.parentRect).toEqual(marked.rect);
+    // El Popup nuevo no lleva autor. Las del otro lector, que se reescriben, siguen con el suyo.
+    const objects = [...appended(saved, original).matchAll(/\d+ 0 obj\s*(<<[\s\S]*?)endobj/g)].map(
+      (m) => m[1],
+    );
+    const popups = objects.filter((o) => /\/Subtype\s*\/Popup\b/.test(o));
+    // El nuevo y el de la nota del otro lector (que PDFium reescribe al leer su enlace).
+    expect(popups.length).toBeGreaterThanOrEqual(1);
+    for (const p of popups) expect(p).not.toMatch(AUTHOR);
+    expect(marked.titleObj.str).toBe(text.titleObj.str);
+    expect(text.titleObj.str).not.toBe('');
+  });
+
+  test('bad notes are operation errors and leave nothing on the page', () => {
+    const { id } = core.open(readFixture('texto.pdf'));
+    const bad: unknown[] = [
+      { subtype: 'Text', name: newName() },
+      { subtype: 'Text', name: newName(), at: { x: 1.5, y: 0.5 } },
+      { subtype: 'Text', name: newName(), at: { x: Number.NaN, y: 0.5 } },
+      { subtype: 'Text', name: '', at: { x: 0.5, y: 0.5 } },
+      { subtype: 'Text', name: newName(), at: { x: 0.5, y: 0.5 }, contents: 42 },
+      { subtype: 'Highlight', name: newName(), color: rgb(MARK.yellow), chars: knownChars(id), contents: 42 },
+    ];
+    for (const annotation of bad)
+      expect(
+        codeOf(() => core.createAnnotation(id, 0, annotation as never)),
+        JSON.stringify(annotation),
+      ).toBe('operation');
+    expect(core.annotations(id, 0)).toEqual([]);
+    expect(latin1(core.save(id, true))).not.toMatch(/\/Subtype\s*\/(Popup|Text)\b/);
+    const { key } = core.createAnnotation(id, 0, {
+      subtype: 'Highlight',
+      name: newName(),
+      color: rgb(MARK.yellow),
+      chars: knownChars(id),
+    });
+    expect(codeOf(() => core.updateAnnotation(id, 0, key, { contents: 42 as never }))).toBe('operation');
+    expect(codeOf(() => core.updateAnnotation(id, 0, key, {}))).toBe('operation');
     core.close(id);
   });
 });

@@ -110,11 +110,11 @@ async function execute(c: Core, p: OpRequest): Promise<[unknown, Transferable[]]
     }
     case 'createAnnotation': {
       const a = p.args as Operations['createAnnotation'][0];
-      return [c.createAnnotation(a.id, a.page, a.mark), []];
+      return [c.createAnnotation(a.id, a.page, a.annotation), []];
     }
     case 'updateAnnotation': {
       const a = p.args as Operations['updateAnnotation'][0];
-      return [c.updateAnnotation(a.id, a.page, a.key, a.color), []];
+      return [c.updateAnnotation(a.id, a.page, a.key, a.edit), []];
     }
     case 'annotationList': {
       const a = p.args as Operations['annotationList'][0];
