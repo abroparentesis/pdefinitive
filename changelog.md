@@ -21,6 +21,8 @@
     - editar el texto es un paso aparte, que se deshace y se rehace;
     - el cambio neto pasa a ser `edit`, con color y texto.
   - El editor se abre mientras se crea la anotación: el recorrido T-15 encontró que se perdían las primeras letras.
+  - Cerrar el editor mete el texto en la cola de la pestaña al momento, aunque la nota aún se esté creando. Antes, un Ctrl+Z en ese intervalo ocultaba la nota y el texto entraba después como otro paso. Lo demuestra `state.test.ts`.
+  - El arnés: `history()` y lo guardado que leen los tests esperan a que esa cola quede vacía (`settled()`).
 - CI:
   - macOS sale de los pushes y de los PR. Corre con `workflow_dispatch`, con las etiquetas `v*` y los lunes a las 06:00 UTC, en `macos-14`: en la cuenta nueva no recibía máquina y dejaba la CI en rojo.
   - Pasada de tiempos. Los tests que miden un tiempo de reloj (etiqueta `@tiempo`: CA4 de teselas, CA7, CA8 y CA1) corren aparte con un solo worker, en local (`tools/suite.mjs`, paso `playwright-tiempos`) y en la CI.
@@ -29,7 +31,7 @@
 - Ni la spec ni `tasks.md` cambian. Sin dependencias nuevas.
 
 **Probado.**
-- `pnpm test:rapido`: 255 tests.
+- `pnpm test:rapido`: 256 tests.
 - `tests/e2e/notas.spec.ts`, en Chromium y Firefox: CA4, CA5, CA6 (en la vista) y el recorrido del tramo (T-15), con la comprobación de red. `anotar.spec.ts` amplía CA19 con N y Mayús+N.
 - Tras separar la pasada de tiempos, tiles, anotar y notas, 5 vueltas en los dos navegadores: 145 OK en paralelo y 30 OK con un worker, sin fallos.
 - `pnpm test`: todo OK, en unos 383 s, enchufado.
@@ -43,6 +45,7 @@
   | `test:memoria` | alta-densidad | 503 / 513 / 499 | 301 / 299 (−1 %) |
 
 - Revisión visual del mantenedor: el editor de nota y la nota suelta, OK.
+- La CI del primer push del cierre falló en `notas.spec.ts:103` (Chromium): justo después de «Listo», el historial tenía 1 paso y no 2. El test leía el historial antes de que terminara el cambio encolado. Tras la corrección (arriba), notas y anotar, 5 vueltas en Chromium y Firefox: 140 OK.
 
 **Abierto.**
 - Ctrl+S y Ctrl+Mayús+S, en el tramo 3. Lo guardado en los tests sigue siendo el `save` de H0.

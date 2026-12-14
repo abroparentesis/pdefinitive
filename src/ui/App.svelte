@@ -891,10 +891,15 @@
               listDone: a.baseDone,
             };
           },
-          history: () => {
+          // El historial y la cola, cuando terminan los cambios ya pedidos (cerrar una nota, Ctrl+Z…):
+          // lo que se ve al instante depende de lo rápido que conteste el motor.
+          history: async () => {
             const a = active?.annotations;
-            return a ? { undo: a.done.length, redo: a.undone.length } : null;
+            if (!a) return null;
+            await a.settled();
+            return { undo: a.done.length, redo: a.undone.length };
           },
+          settled: () => active?.annotations.settled() ?? Promise.resolve(),
           dirty: () => active?.annotations.dirty ?? false,
           // CA21: una petición lenta sobre ese documento y la caída del Worker por el camino de una real.
           killWorker: (docId: DocumentId, afterMs = 300) =>

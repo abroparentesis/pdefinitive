@@ -114,10 +114,12 @@ export interface Saved {
   contents: string;
 }
 
-/** Bytes del documento de la vista, guardado con el `save` de H0. */
+/** Bytes del documento de la vista, guardado con el `save` de H0, cuando terminan los cambios ya
+ *  pedidos a la pestaña (cerrar una nota, Ctrl+Z…). */
 export async function savedBytes(page: Page): Promise<Uint8Array> {
   const bytes = await page.evaluate(async () => {
     const h = (window as unknown as HarnessWindow).__harness;
+    await h.settled();
     return Array.from(await h.engine.save(h.docId()!, { incremental: true }));
   });
   return new Uint8Array(bytes);

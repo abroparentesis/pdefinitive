@@ -251,16 +251,21 @@ export class TabAnnotations {
     });
   }
 
-  /** Cierra el editor: con `text`, aplica lo escrito si cambió (cuando su anotación esté creada); con
-   *  `null`, lo descarta (Esc). */
-  async closeNote(text: string | null): Promise<void> {
+  /** Cierra el editor: con `text`, aplica lo escrito si cambió; con `null`, lo descarta (Esc). Entra
+   *  en la cola al cerrar, aunque su anotación aún se esté creando: lo que venga detrás (un Ctrl+Z)
+   *  espera a que el texto esté puesto. */
+  closeNote(text: string | null): Promise<void> {
     const editing = this.editing;
     this.editing = null;
-    if (!editing || text === null || text === editing.text) return;
-    const created = editing.creating ? await editing.creating : undefined;
-    const key = editing.key ?? created?.key;
-    if (!key) return;
-    await this.setContents({ page: created?.page ?? editing.page, key }, editing.text, text, editing.joins);
+    if (!editing || text === null || text === editing.text) return Promise.resolve();
+    return this.run(async () => {
+      // La creación va antes en la cola: aquí ya terminó. Si falló, ya se avisó al crear.
+      const created = editing.creating ? await editing.creating.catch(() => undefined) : undefined;
+      const key = editing.key ?? created?.key;
+      if (!key) return;
+      const target = { page: created?.page ?? editing.page, key };
+      await this.writeContents(target, editing.text, text, editing.joins);
+    });
   }
 
   /**
@@ -273,26 +278,39 @@ export class TabAnnotations {
     to: string,
     joins: boolean,
   ): Promise<void> {
-    return this.run(async () => {
-      if (from === to) return;
-      await this.engine.updateAnnotation(this.docId, target.page, target.key, { contents: to });
-      this.bump(target.page);
-      const last = this.history.done.at(-1);
-      const at =
-        joins && last && this.history.undone.length === 0
-          ? last.findIndex(
-              (c) => c.kind === 'create' && c.mark.page === target.page && c.mark.key === target.key,
-            )
-          : -1;
-      if (last && at >= 0) {
-        this.history.amend(
-          last.map((c) =>
-            c.kind === 'create' && c === last[at] ? { kind: 'create', mark: { ...c.mark, contents: to } } : c,
-          ),
-        );
-        this.sync();
-      } else this.commit([{ kind: 'contents', page: target.page, key: target.key, from, to }]);
-    });
+    return this.run(() => this.writeContents(target, from, to, joins));
+  }
+
+  /** Espera a que la cola de cambios quede vacía (el arnés de los tests lee el estado después). */
+  settled(): Promise<void> {
+    return this.queue.then(() => {});
+  }
+
+  /** `setContents`, ya dentro de la cola. */
+  private async writeContents(
+    target: { page: number; key: AnnotationKey },
+    from: string,
+    to: string,
+    joins: boolean,
+  ): Promise<void> {
+    if (from === to) return;
+    await this.engine.updateAnnotation(this.docId, target.page, target.key, { contents: to });
+    this.bump(target.page);
+    const last = this.history.done.at(-1);
+    const at =
+      joins && last && this.history.undone.length === 0
+        ? last.findIndex(
+            (c) => c.kind === 'create' && c.mark.page === target.page && c.mark.key === target.key,
+          )
+        : -1;
+    if (last && at >= 0) {
+      this.history.amend(
+        last.map((c) =>
+          c.kind === 'create' && c === last[at] ? { kind: 'create', mark: { ...c.mark, contents: to } } : c,
+        ),
+      );
+      this.sync();
+    } else this.commit([{ kind: 'contents', page: target.page, key: target.key, from, to }]);
   }
 
   /** Cambia el color de la anotación seleccionada (no el de una nota suelta). */

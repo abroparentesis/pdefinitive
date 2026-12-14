@@ -252,7 +252,10 @@ export interface HarnessWindow {
       }[];
       listDone: boolean;
     } | null;
-    history: () => { undo: number; redo: number } | null;
+    /** Después de los cambios ya pedidos a la pestaña. */
+    history: () => Promise<{ undo: number; redo: number } | null>;
+    /** Espera a que terminen los cambios ya pedidos a la pestaña. */
+    settled: () => Promise<void>;
     dirty: () => boolean;
     killWorker: (docId: number, afterMs?: number) => Promise<void>;
   };
