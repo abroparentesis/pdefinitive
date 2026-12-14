@@ -51,21 +51,35 @@ async fn save_dialog(
     state: Shared<'_>,
     suggested_name: String,
 ) -> Result<Option<String>, FileError> {
-    let picked = window
-        .dialog()
-        .file()
-        .set_parent(&window)
-        .add_filter("PDF", PDF_EXTENSIONS)
-        .set_file_name(suggested_name)
-        .blocking_save_file();
-    let Some(picked) = picked else {
-        return Ok(None);
+    let path = match save_answer(std::env::var_os("PDEFINITIVE_SAVE_AS_DIR"), &suggested_name) {
+        Some(path) => path,
+        None => {
+            let picked = window
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .add_filter("PDF", PDF_EXTENSIONS)
+                .set_file_name(suggested_name)
+                .blocking_save_file();
+            let Some(picked) = picked else {
+                return Ok(None);
+            };
+            picked
+                .into_path()
+                .map_err(|e| FileError::new(FileErrorCode::Other, e))?
+        }
     };
-    let path = picked
-        .into_path()
-        .map_err(|e| FileError::new(FileErrorCode::Other, e))?;
     let canonical = lock(&state).choose_to_save(&path)?;
     Ok(Some(canonical.to_string_lossy().into_owned()))
+}
+
+/// Gancho de pruebas de CA9 (spec 002), en D-03 como `PDEFINITIVE_DATA_DIR`: no puede llegar al
+/// binario que se publique (antes de H5). Con `PDEFINITIVE_SAVE_AS_DIR`, «Guardar como» no abre el
+/// diálogo y contesta como si el usuario aceptara el nombre propuesto en esa carpeta. La ruta sigue el
+/// mismo camino que la del diálogo (D-01, `choose_to_save`). Solo el nombre: nunca otra carpeta.
+fn save_answer(dir: Option<std::ffi::OsString>, suggested_name: &str) -> Option<PathBuf> {
+    let name = Path::new(suggested_name).file_name()?;
+    Some(PathBuf::from(dir?).join(name))
 }
 
 /// Lee un fichero permitido entero y lo devuelve en binario por el IPC (sin pasar por JSON). Una
@@ -817,6 +831,49 @@ mod tests {
         let target = folder.join("document á.pdf");
         std::fs::write(&target, ORIGINAL).unwrap();
         (folder, target)
+    }
+
+    #[test]
+    fn the_save_as_hook_answers_a_new_file_in_its_folder_chosen_like_the_dialog() {
+        let (folder, _) = setup("save-as-hook");
+        let chosen = folder.join("elegida");
+        std::fs::create_dir_all(&chosen).unwrap();
+        // Sin la variable, no hay respuesta: se abre el diálogo real.
+        assert_eq!(save_answer(None, "a.pdf"), None);
+        // Con ella, el nombre propuesto en esa carpeta; solo el nombre, nunca otra carpeta.
+        let dir = Some(chosen.clone().into_os_string());
+        assert_eq!(
+            save_answer(dir.clone(), "a.pdf"),
+            Some(chosen.join("a.pdf"))
+        );
+        assert_eq!(
+            save_answer(dir.clone(), r"..\..\fuera.pdf"),
+            Some(chosen.join("fuera.pdf"))
+        );
+        assert_eq!(save_answer(dir.clone(), ""), None);
+
+        // La respuesta pasa por D-01 como la del diálogo: antes no se puede escribir; después de
+        // elegirla, se escribe el fichero nuevo, y solo ese.
+        let mut state = AppState::load(folder.join("data"));
+        let target = save_answer(dir, "nuevo á.pdf").unwrap();
+        assert!(!target.exists());
+        assert_eq!(
+            write_checked(state.check_write(&target), b"new", Some(&hex(b"new")), None)
+                .unwrap_err()
+                .code,
+            WriteErrorCode::NotAllowed
+        );
+        let canonical = state.choose_to_save(&target).unwrap();
+        write_checked(
+            state.check_write(&canonical),
+            b"new",
+            Some(&hex(b"new")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        assert_eq!(listing(&chosen), vec!["nuevo á.pdf".to_string()]);
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     fn listing(folder: &Path) -> Vec<String> {

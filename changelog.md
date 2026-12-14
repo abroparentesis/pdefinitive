@@ -15,7 +15,7 @@
   - `write_atomic` escribe un temporal `.<nombre>.pdefinitive-<16 hex>.tmp` junto al destino y lo vuelca a disco. Comprueba el SHA-256 y la marca (tamaño y fecha del último guardado o apertura), y renombra.
   - Fallos: `read_only`, `locked`, `disk_full`, `changed`, `not_allowed` y `other`. En todos, el destino queda intacto y el temporal se borra.
   - Al arrancar, se borran los temporales que quedaron en las carpetas de los recientes.
-  - Gancho de pausa `PDEFINITIVE_SAVE_PAUSE` (D-03).
+  - Ganchos de pruebas (D-03): `PDEFINITIVE_SAVE_PAUSE` detiene el guardado tras el temporal o tras renombrar. `PDEFINITIVE_SAVE_AS_DIR` hace que `save_dialog` conteste, sin abrir el diálogo, el nombre propuesto en esa carpeta; lo registra como elegido igual que el diálogo (D-01).
 - Plataforma (T-19):
   - Guardar y Guardar como, con la marca.
   - En la web, File System Access: el permiso se pide antes de producir los bytes, se escribe con `createWritable` y, si falla, `abort()`.
@@ -31,24 +31,26 @@
   - Si cambió fuera, se abre lo que hay y se avisa.
 - Comprobaciones del escritorio (T-22, T-24):
   - `tools/desktop-save-checks.mjs`, paso `escritorio-guardar` de la suite (solo Windows; en la CI se salta).
-  - «Guardar como» va con la respuesta de `save_dialog` sustituida por CDP, con una ruta de la carpeta temporal: el diálogo real no se abre.
-  - Una primera versión contestaba el diálogo real, que se abre en la última carpeta del usuario (Descargas). Se quitó. No llegó a escribir nada fuera de la carpeta temporal.
+  - «Guardar como» escribe un fichero nuevo con el gancho `PDEFINITIVE_SAVE_AS_DIR`: recorre el camino de producción entero (D-01, `write_atomic`) sin abrir el diálogo real.
+  - Cada ruta que llega a `write_atomic` se apunta, y todas tienen que estar en la carpeta temporal de la prueba.
+  - Dos versiones anteriores se quitaron. La primera contestaba el diálogo real, que se abre en la última carpeta del usuario (Descargas); no llegó a escribir nada fuera de la carpeta temporal. La segunda sustituía la respuesta por CDP, y solo podía escribir sobre un fichero abierto antes.
 - Documentos:
   - D-03 (`specs/000-viabilidad/tasks.md`) suma los ganchos de pruebas de guardar.
   - AGENTS.md cita el paso nuevo de la suite.
   - Ni la spec 002 ni sus tareas cambian.
 
 **Probado.**
-- `pnpm test:rapido`: 290 tests. `cargo test --lib`: 30. `cargo clippy -D warnings`: limpio.
+- `pnpm test:rapido`: 290 tests. `cargo test --lib`: 31. `cargo clippy -D warnings`: limpio.
 - `tests/e2e/guardar.spec.ts`, en Chromium y Firefox (17 OK, 3 saltados): CA8 a CA11, CA13, CA14, CA15, CA17 y CA22, y el recorrido del tramo (T-24) con la comprobación de red. `anotar.spec.ts` y `notas.spec.ts` leen lo guardado con Ctrl+S.
-- Escritorio, build de release, 14 de 14 en 34 s:
-  - Guardar dos veces y Guardar como.
+- Escritorio, build de release, 15 de 15 en 32 s:
+  - Guardar dos veces, y Guardar como a un fichero nuevo.
   - Fichero bloqueado, de solo lectura y cambiado fuera.
   - Contraseña.
   - El PDF de 1.000 páginas.
   - Caída del Worker con cambios.
   - Cerrar la ventana con tres pestañas con cambios.
   - La app matada tras escribir el temporal y tras renombrar.
+  - Toda ruta escrita, dentro de la carpeta temporal.
 - Anexo (CA10): 2.226 B con el fixture y 10.555 B con el PDF de 1.000 páginas, igual en la web y en el escritorio.
 - Firma (CA11): válida, con 1.918 B añadidos tras la revisión firmada.
 
@@ -59,7 +61,6 @@
   - en Edge con `pnpm dev`, Ctrl+O con el selector y Ctrl+S en el mismo fichero;
   - Edge y Adobe con `guardado.pdf` y `firmado-anotado.pdf` (T-28).
 - WebKit, solo en la CI.
-- En el escritorio, «Guardar como» no se prueba con un destino que aún no existe. D-01 solo deja escribir donde eligió el usuario, y con la respuesta sustituida la ruta tiene que ser un fichero abierto antes, como en H1. Ese caso, un destino nuevo, se prueba en la web (Chromium, OPFS).
 
 ## 2026-12-14 — H2, tramo 2: notas y su editor
 
