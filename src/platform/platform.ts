@@ -44,6 +44,17 @@ export interface SaveResult {
   downloaded: string | null;
 }
 
+/**
+ * Cerrar la ventana con la app (escritorio). Si hay cambios sin guardar (`pending`), `confirm` pregunta
+ * por cada pestaña y da `false` si se cancela: la ventana sigue abierta (spec 002, F-11). Si no,
+ * `flush` guarda lo pendiente (F-07) y se cierra.
+ */
+export interface CloseHandlers {
+  pending: () => boolean;
+  confirm: () => Promise<boolean>;
+  flush: () => Promise<void>;
+}
+
 /** Gancho de pruebas de guardar en la web (D-03; spec 002, tasks.md, «Gancho de pruebas»): solo con
  *  `?harness` y solo en Chromium, que tiene File System Access y OPFS. */
 export interface PlatformTesting {
@@ -87,8 +98,8 @@ export interface Platform {
   forgetRecent(key: string): Promise<void>;
   readSettings(): Promise<Settings>;
   saveSettings(settings: Settings): Promise<void>;
-  /** Al cerrar la app: `flush` guarda lo pendiente antes de que se cierre (escritorio). */
-  onClose(flush: () => Promise<void>): void;
+  /** Al cerrar la ventana (escritorio; en la web, la interfaz usa `beforeunload`). */
+  onClose(handlers: CloseHandlers): void;
   /**
    * Guardar (spec 002, F-11): escribe en el fichero abierto, si sigue como se abrió o se guardó (si no,
    * `changed` sin escribir). En la web sin File System Access, descarga una copia.

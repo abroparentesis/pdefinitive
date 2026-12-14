@@ -4,6 +4,7 @@ mod state;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::Value;
@@ -553,10 +554,49 @@ fn request_open(app: &AppHandle, paths: impl IntoIterator<Item = PathBuf>) {
 /// Plazo para que la interfaz guarde la posición al cerrar la ventana antes de cerrarla igualmente.
 const CLOSE_GRACE: std::time::Duration = std::time::Duration::from_millis(1500);
 
+/// Cierres de la ventana pedidos, numerados. Pasado el plazo, un cierre se hace aunque la interfaz no
+/// conteste, salvo que lo haya retenido para preguntar por los cambios sin guardar (spec 002, F-11).
+#[derive(Default)]
+struct CloseRequests {
+    requested: AtomicU64,
+    held: AtomicU64,
+}
+
+impl CloseRequests {
+    /// Un cierre nuevo: su número.
+    fn request(&self) -> u64 {
+        self.requested.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// La interfaz retiene el último cierre pedido: no se cierra al acabar el plazo.
+    fn hold(&self) {
+        self.held
+            .store(self.requested.load(Ordering::SeqCst), Ordering::SeqCst);
+    }
+
+    /// Al acabar el plazo de `request`: se cierra si sigue siendo el último y nadie lo retuvo.
+    fn expires(&self, request: u64) -> bool {
+        self.requested.load(Ordering::SeqCst) == request
+            && self.held.load(Ordering::SeqCst) != request
+    }
+}
+
+static CLOSES: CloseRequests = CloseRequests {
+    requested: AtomicU64::new(0),
+    held: AtomicU64::new(0),
+};
+
 /// La interfaz ya guardó lo pendiente: la ventana se cierra.
 #[tauri::command]
 fn close_window(window: tauri::Window) {
     let _ = window.destroy();
+}
+
+/// La interfaz pregunta por los cambios sin guardar antes de cerrar: el cierre en curso no se hace
+/// solo al acabar el plazo. Si se cancela, la ventana sigue abierta.
+#[tauri::command]
+fn hold_close() {
+    CLOSES.hold();
 }
 
 /// Enlaces externos (spec, F-03): solo `http`, `https` y `mailto`, con las mismas reglas que
@@ -656,13 +696,17 @@ pub fn run() {
             }
             WindowEvent::CloseRequested { api, .. } => {
                 // La interfaz guarda la posición (F-07) y llama a `close_window`; si no responde a
-                // tiempo, la ventana se cierra igual.
+                // tiempo, la ventana se cierra igual, salvo que retenga el cierre para preguntar por
+                // los cambios sin guardar (`hold_close`, spec 002).
                 api.prevent_close();
+                let request = CLOSES.request();
                 let _ = window.emit("app-closing", ());
                 let window = window.clone();
                 std::thread::spawn(move || {
                     std::thread::sleep(CLOSE_GRACE);
-                    let _ = window.destroy();
+                    if CLOSES.expires(request) {
+                        let _ = window.destroy();
+                    }
                 });
             }
             _ => {}
@@ -681,6 +725,7 @@ pub fn run() {
             read_settings,
             save_settings,
             close_window,
+            hold_close,
             open_external
         ])
         .run(tauri::generate_context!())
@@ -690,6 +735,26 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_close_not_held_ends_with_the_grace_and_a_held_one_does_not() {
+        let closes = CloseRequests::default();
+        let first = closes.request();
+        assert!(
+            closes.expires(first),
+            "sin respuesta de la interfaz, se cierra"
+        );
+        let second = closes.request();
+        closes.hold();
+        assert!(!closes.expires(second), "retenido mientras pregunta");
+        // Cancelar no cierra; un cierre nuevo vuelve a tener su plazo hasta que se retenga.
+        let third = closes.request();
+        assert!(closes.expires(third));
+        assert!(
+            !closes.expires(second),
+            "el plazo de un cierre anterior no cierra uno nuevo retenido"
+        );
+    }
 
     #[test]
     fn open_external_accepts_only_http_https_and_mailto() {

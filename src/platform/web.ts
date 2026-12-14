@@ -335,7 +335,8 @@ export function createWebPlatform({
       await writeValue('settings', parseSettings(settings));
     },
     onClose() {
-      // En la web, la interfaz guarda con `visibilitychange` y `pagehide`.
+      // En la web, la interfaz guarda con `visibilitychange` y `pagehide`, y avisa de los cambios sin
+      // guardar con `beforeunload`.
     },
     async save(target, produce): Promise<SaveResult> {
       const { handle } = target.ref as WebRef;

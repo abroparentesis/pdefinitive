@@ -141,8 +141,22 @@ export function createTauriPlatform({ verify }: { verify: VerifyPdf }): Platform
     async saveSettings(settings) {
       await call('save_settings', { settings: parseSettings(settings) });
     },
-    onClose(flush) {
+    onClose({ pending, confirm, flush }) {
+      // Mientras se pregunta por los cambios sin guardar, otro cierre solo se retiene: una pregunta
+      // cada vez.
+      let asking = false;
       void listen('app-closing', async () => {
+        if (asking || pending()) {
+          // Rust cierra igualmente al acabar su plazo si nadie retiene el cierre (src-tauri, CLOSES).
+          await invoke('hold_close');
+          if (asking) return;
+          asking = true;
+          try {
+            if (!(await confirm())) return; // Cancelar: la ventana sigue abierta
+          } finally {
+            asking = false;
+          }
+        }
         const timeout = new Promise((resolve) => setTimeout(resolve, CLOSE_FLUSH_MS));
         try {
           await Promise.race([flush(), timeout]);

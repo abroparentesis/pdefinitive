@@ -353,3 +353,83 @@ test('CA10: the 1,000-page PDF gone through, searched and highlighted saves an a
   expect(annex).toBeLessThan(64 * 1024);
   expect(await activeName(page)).toBe('pdf-cervantes-mil-paginas.pdf');
 });
+
+test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel keeps it, Do not save closes it and the file does not change, Save writes and closes; without changes there is no dialog; beforeunload only with changes', async ({
+  page,
+  browserName,
+}) => {
+  const original = new Uint8Array(readFileSync(TEXTO));
+  const chromium = browserName === 'chromium';
+  const downloads: string[] = [];
+  page.on('download', (d) => downloads.push(d.suggestedFilename()));
+  const dialog = page.getByRole('alertdialog', { name: '¿Guardar los cambios de texto.pdf?' });
+  const tabs = page.getByRole('tab');
+  const annotate = async () => {
+    await dragLine(page, 1, KNOWN_LINE);
+    await page.keyboard.press('h');
+    await expect(unsaved(page)).toBeVisible();
+  };
+  await page.goto('/?harness');
+
+  // Sin cambios, cerrar no pregunta.
+  await openPainted(page, TEXTO);
+  await page.keyboard.press('Alt+W');
+  await expect(tabs).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
+
+  // Con cambios: Alt+W y Cancelar (Esc), la × y Cancelar; la pestaña sigue, con su indicador.
+  await openPainted(page, TEXTO);
+  if (chromium)
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('texto.pdf'));
+  await annotate();
+  await page.keyboard.press('Alt+W');
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText('Tienes anotaciones sin guardar. Si cierras sin guardar, se perderán.');
+  await expect(dialog.getByRole('button')).toHaveText(['Guardar', 'No guardar', 'Cancelar']);
+  await expect(dialog.getByRole('button', { name: 'Guardar', exact: true })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole('button', { name: 'Cerrar «texto.pdf»' }).click();
+  await dialog.getByRole('button', { name: 'Cancelar' }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(tabs).toHaveCount(1);
+  await expect(unsaved(page)).toBeVisible();
+
+  // Clic central y No guardar: se cierra y el fichero no cambia.
+  await tabs.first().click({ button: 'middle' });
+  await dialog.getByRole('button', { name: 'No guardar' }).click();
+  await expect(tabs).toHaveCount(0);
+  if (chromium) expect(sha256((await opfsBytes(page, 'texto.pdf'))!)).toBe(sha256(original));
+  expect(downloads).toEqual([]);
+
+  // Guardar: escribe y cierra.
+  await openPainted(page, TEXTO);
+  if (chromium)
+    await page.evaluate(() => (window as unknown as HarnessWindow).__harness.useOpfs('texto.pdf'));
+  await annotate();
+  await page.keyboard.press('Alt+W');
+  await dialog.getByRole('button', { name: 'Guardar', exact: true }).click();
+  await expect(tabs).toHaveCount(0);
+  if (chromium) {
+    const saved = (await opfsBytes(page, 'texto.pdf'))!;
+    expect(startsWith(saved, original)).toBe(true);
+    expect((await annotationsIn(saved))[0].map((a) => a.subtype)).toEqual(['Highlight']);
+  } else await expect.poll(() => downloads).toEqual(['texto.pdf']);
+
+  // beforeunload: con cambios, el navegador pregunta (y se queda); sin cambios, la página se cierra.
+  await openPainted(page, TEXTO);
+  await annotate();
+  const asked: string[] = [];
+  page.on('dialog', (d) => {
+    asked.push(d.type());
+    void d.dismiss();
+  });
+  await page.close({ runBeforeUnload: true });
+  await expect.poll(() => asked).toEqual(['beforeunload']);
+  expect(page.isClosed()).toBe(false);
+  await page.keyboard.press('Control+Z');
+  await expect(unsaved(page)).toHaveCount(0);
+  await page.close({ runBeforeUnload: true });
+  await expect.poll(() => page.isClosed()).toBe(true);
+  expect(asked).toEqual(['beforeunload']);
+});

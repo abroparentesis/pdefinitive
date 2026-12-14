@@ -62,6 +62,7 @@
   import { nextRotation } from './viewer/rotation';
   import Viewer from './viewer/Viewer.svelte';
   import { DEFAULT_ZOOM } from './viewer/zoom';
+  import UnsavedDialog from './UnsavedDialog.svelte';
   import ZoomControl from './ZoomControl.svelte';
 
   let {
@@ -141,6 +142,11 @@
   /** Enlace externo que espera confirmación (F-03). */
   let pendingLink = $state<string | null>(null);
   let firstPainted = true;
+  type UnsavedAnswer = 'save' | 'discard' | 'cancel';
+  /** La pregunta de cerrar con cambios (F-11): de qué pestaña y quién espera la respuesta. */
+  let unsavedQuestion = $state.raw<{ name: string; answer: (a: UnsavedAnswer) => void } | null>(null);
+  /** Alguna pestaña tiene cambios sin guardar: en la web, el aviso del navegador al salir. */
+  const anyUnsaved = $derived(tabs.list.some((t) => t.status === 'open' && t.annotations.dirty));
   /** Gancho de pruebas (D-03): el siguiente guardado quita el cifrado antes de comprobar (CA14). */
   let breakEncryption = false;
   /** Claves que se están abriendo, para no abrir dos veces el mismo fichero a la vez. No se pinta. */
@@ -194,6 +200,15 @@
 
   $effect(() => {
     document.documentElement.lang = i18n.locale;
+  });
+
+  // Web: con cambios sin guardar, cerrar o recargar la pestaña del navegador lo avisa (F-11). Solo
+  // mientras los haya: sin ellos, el navegador no pregunta.
+  $effect(() => {
+    if (platform.kind !== 'web' || !anyUnsaved) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
   });
 
   // --- Posición y recientes (F-07) ---
@@ -416,6 +431,55 @@
     saver.flush();
     focusViewer = true;
     tabs = cycleTab(tabs, step);
+  }
+
+  /** ¿Tiene la pestaña cambios sin guardar? Antes, lo escrito en el editor de nota entra en la cola. */
+  async function hasUnsaved(tab: Tab): Promise<boolean> {
+    if (tab.status !== 'open') return false;
+    if (tab === active) viewer?.applyNote();
+    await tab.annotations.settled();
+    return tab.annotations.dirty;
+  }
+
+  /** Pregunta qué hacer con los cambios de una pestaña. Una pregunta nueva cancela la que hubiera. */
+  function askUnsaved(tab: Tab): Promise<UnsavedAnswer> {
+    unsavedQuestion?.answer('cancel');
+    return new Promise((resolve) => {
+      unsavedQuestion = {
+        name: tab.name,
+        answer: (answer) => {
+          unsavedQuestion = null;
+          resolve(answer);
+        },
+      };
+    });
+  }
+
+  /** Cerrar una pestaña a petición del usuario (×, Ctrl+W, clic central, menú): con cambios, pregunta
+   *  (F-11). Guardar que falla deja la pestaña abierta, con su aviso. */
+  async function requestClose(uid: number): Promise<void> {
+    const tab = tabOf(uid);
+    if (!tab) return;
+    if (await hasUnsaved(tab)) {
+      const answer = await askUnsaved(tab);
+      if (answer === 'cancel') return void backToViewer();
+      if (answer === 'save' && !(await save(uid, false))) return;
+    }
+    close(uid);
+  }
+
+  /** Cerrar la ventana (escritorio): una pregunta por cada pestaña con cambios, una tras otra, con su
+   *  documento a la vista. Cancelar en cualquiera, o un Guardar que falla, deja la app abierta. */
+  async function confirmCloseAll(): Promise<boolean> {
+    for (const { uid } of tabs.list) {
+      const tab = tabOf(uid);
+      if (!tab || !(await hasUnsaved(tab))) continue;
+      activate(uid, false);
+      const answer = await askUnsaved(tab);
+      if (answer === 'cancel') return false;
+      if (answer === 'save' && !(await save(uid, false))) return false;
+    }
+    return true;
   }
 
   function close(uid: number): void {
@@ -829,7 +893,7 @@
 
   function onKeyDown(event: KeyboardEvent) {
     // Con un diálogo modal, ningún atajo de la app.
-    if (passwordFor || goToOpen || pendingLink || event.defaultPrevented) return;
+    if (passwordFor || goToOpen || pendingLink || unsavedQuestion || event.defaultPrevented) return;
     const target = event.target instanceof Element ? event.target : null;
     const where = whereOf(target);
     const tab = active?.status === 'open' ? active : null;
@@ -869,7 +933,7 @@
         break;
       case 'closeTab':
         event.preventDefault();
-        if (active) close(active.uid);
+        if (active) void requestClose(active.uid);
         break;
       case 'nextTab':
         event.preventDefault();
@@ -973,7 +1037,7 @@
   function onTabAuxClick(event: MouseEvent, uid: number) {
     if (event.button !== 1) return;
     event.preventDefault();
-    close(uid);
+    void requestClose(uid);
   }
 
   onMount(() => {
@@ -983,7 +1047,12 @@
       file: (file) => void openFile(file),
       error: (error, name) => readFailed(error, name),
     });
-    platform.onClose(flushPosition);
+    platform.onClose({
+      // Con el editor de nota abierto puede haber texto aún sin aplicar: también se pregunta.
+      pending: () => anyUnsaved || active?.annotations.editing != null,
+      confirm: confirmCloseAll,
+      flush: flushPosition,
+    });
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') void flushPosition();
     };
@@ -1144,7 +1213,7 @@
             class="tab-close"
             aria-label={t('tabs.close', { name: tab.name })}
             title={t('tabs.close', { name: tab.name })}
-            onclick={() => close(tab.uid)}
+            onclick={() => void requestClose(tab.uid)}
           >
             <svg viewBox="0 0 12 12" width="10" height="10" aria-hidden="true">
               <path d="M2 2l8 8M10 2l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
@@ -1194,7 +1263,7 @@
       onshow={refreshRecents}
       onopen={openDialog}
       onrecent={openRecent}
-      onclosetab={() => active && close(active.uid)}
+      onclosetab={() => active && void requestClose(active.uid)}
       ongotopage={openGoTo}
       ontogglepanel={togglePanel}
       onrotate={rotate}
@@ -1299,6 +1368,16 @@
     <div class="drop-hint"><p>{t('drop.hint')}</p></div>
   {/if}
 </div>
+
+{#if unsavedQuestion}
+  {@const question = unsavedQuestion}
+  <UnsavedDialog
+    name={question.name}
+    onsave={() => question.answer('save')}
+    ondiscard={() => question.answer('discard')}
+    oncancel={() => question.answer('cancel')}
+  />
+{/if}
 
 {#if passwordFor}
   {#key passwordFor}

@@ -19,7 +19,14 @@ vi.mock('@tauri-apps/api/core', () => ({
     return null;
   }),
 }));
-vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => {}) }));
+// Los eventos de Rust: el test los emite a mano.
+const listeners: Record<string, () => Promise<void> | void> = {};
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: vi.fn(async (event: string, handler: () => Promise<void> | void) => {
+    listeners[event] = handler;
+    return () => {};
+  }),
+}));
 vi.mock('@tauri-apps/api/webview', () => ({ getCurrentWebview: vi.fn() }));
 
 const { createTauriPlatform } = await import('./tauri');
@@ -134,5 +141,70 @@ describe('desktop save (spec 002, T-19)', () => {
         .catch((e) => e),
     ).toBe(encryption);
     expect(calls).toEqual([]);
+  });
+});
+
+describe('closing the window (spec 002, T-21)', () => {
+  beforeEach(() => {
+    calls.length = 0;
+  });
+
+  test('without unsaved changes: the position is flushed and the window closes, with no question', async () => {
+    const platform = createTauriPlatform({ verify: async () => {} });
+    const order: string[] = [];
+    platform.onClose({
+      pending: () => false,
+      confirm: async () => (order.push('confirm'), true),
+      flush: async () => void order.push('flush'),
+    });
+    await vi.waitFor(() => expect(listeners['app-closing']).toBeDefined());
+    await listeners['app-closing']();
+    expect(order).toEqual(['flush']);
+    expect(calls.map((c) => c.command)).toEqual(['close_window']);
+  });
+
+  test('with unsaved changes the close is held while asking; Cancel leaves the window open; otherwise it closes', async () => {
+    const platform = createTauriPlatform({ verify: async () => {} });
+    let answer = false;
+    const order: string[] = [];
+    platform.onClose({
+      pending: () => true,
+      confirm: async () => (order.push('confirm'), answer),
+      flush: async () => void order.push('flush'),
+    });
+    await vi.waitFor(() => expect(listeners['app-closing']).toBeDefined());
+    await listeners['app-closing']();
+    expect(calls.map((c) => c.command)).toEqual(['hold_close']);
+    expect(order).toEqual(['confirm']);
+
+    calls.length = 0;
+    order.length = 0;
+    answer = true;
+    await listeners['app-closing']();
+    expect(calls.map((c) => c.command)).toEqual(['hold_close', 'close_window']);
+    expect(order).toEqual(['confirm', 'flush']);
+  });
+
+  test('a second close while asking only holds it again: one question at a time', async () => {
+    const platform = createTauriPlatform({ verify: async () => {} });
+    let answer!: (value: boolean) => void;
+    let asked = 0;
+    platform.onClose({
+      pending: () => true,
+      confirm: () => {
+        asked++;
+        return new Promise<boolean>((resolve) => (answer = resolve));
+      },
+      flush: async () => {},
+    });
+    await vi.waitFor(() => expect(listeners['app-closing']).toBeDefined());
+    const first = listeners['app-closing']();
+    await vi.waitFor(() => expect(asked).toBe(1));
+    await listeners['app-closing']();
+    expect(asked).toBe(1);
+    expect(calls.map((c) => c.command)).toEqual(['hold_close', 'hold_close']);
+    answer(false);
+    await first;
+    expect(calls.map((c) => c.command)).toEqual(['hold_close', 'hold_close']);
   });
 });
