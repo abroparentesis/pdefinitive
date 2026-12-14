@@ -1,5 +1,66 @@
 # Changelog
 
+## 2026-12-14 — H2, tramo 3: guardar
+
+**Hecho.**
+- Firma de prueba (T-16):
+  - `fixtures/firmado.pdf` y `fixtures/firma-prueba.crt.pem`, generados con node-forge 1.4.4, solo de desarrollo; de su licencia doble (BSD-3-Clause o GPL-2.0) se toma BSD-3-Clause.
+  - La clave privada sale de una semilla fija, en memoria, y no se escribe nunca.
+  - `tools/verify-signature.mjs` comprueba que la revisión firmada es un prefijo intacto y que la firma CMS verifica.
+- Motor (T-17):
+  - `saveChanges` guarda desde un documento abierto aparte, con los cambios netos de la sesión (D-02): lo creado y deshecho sin guardar entre medias no llega al fichero.
+  - `markSaved` pasa la vista al documento guardado.
+  - Un PDF con contraseña se guarda cifrado con la misma. Si no se puede, falla con `encryption` y no se escribe nada.
+- Rust (T-18):
+  - `write_atomic` escribe un temporal `.<nombre>.pdefinitive-<16 hex>.tmp` junto al destino y lo vuelca a disco. Comprueba el SHA-256 y la marca (tamaño y fecha del último guardado o apertura), y renombra.
+  - Fallos: `read_only`, `locked`, `disk_full`, `changed`, `not_allowed` y `other`. En todos, el destino queda intacto y el temporal se borra.
+  - Al arrancar, se borran los temporales que quedaron en las carpetas de los recientes.
+  - Gancho de pausa `PDEFINITIVE_SAVE_PAUSE` (D-03).
+- Plataforma (T-19):
+  - Guardar y Guardar como, con la marca.
+  - En la web, File System Access: el permiso se pide antes de producir los bytes, se escribe con `createWritable` y, si falla, `abort()`.
+  - Sin handle (Firefox, WebKit), se descarga una copia y cuenta como guardado.
+- Interfaz (T-20, T-21):
+  - Guardar y Guardar como, en el menú y con Ctrl+S y Ctrl+Shift+S.
+  - Punto de «Cambios sin guardar» en la pestaña.
+  - Un aviso por cada fallo, con su acción: «Guardar como…» o «Descargar una copia».
+  - Al cerrar una pestaña o la ventana con cambios, la pregunta (Guardar, No guardar, Cancelar); en la web, además, `beforeunload`.
+  - Orden de Rust nueva, `hold_close`: con la pregunta abierta, la ventana no se cierra al acabar el plazo de gracia.
+- Caída del Worker con cambios (T-23):
+  - Si el fichero sigue como se abrió o se guardó, los cambios de la sesión se aplican otra vez, con su historial y el indicador. Se compara con la orden de Rust nueva `file_mark`.
+  - Si cambió fuera, se abre lo que hay y se avisa.
+- Comprobaciones del escritorio (T-22, T-24):
+  - `tools/desktop-save-checks.mjs`, paso `escritorio-guardar` de la suite (solo Windows; en la CI se salta).
+  - «Guardar como» va con la respuesta de `save_dialog` sustituida por CDP, con una ruta de la carpeta temporal: el diálogo real no se abre.
+  - Una primera versión contestaba el diálogo real, que se abre en la última carpeta del usuario (Descargas). Se quitó. No llegó a escribir nada fuera de la carpeta temporal.
+- Documentos:
+  - D-03 (`specs/000-viabilidad/tasks.md`) suma los ganchos de pruebas de guardar.
+  - AGENTS.md cita el paso nuevo de la suite.
+  - Ni la spec 002 ni sus tareas cambian.
+
+**Probado.**
+- `pnpm test:rapido`: 290 tests. `cargo test --lib`: 30. `cargo clippy -D warnings`: limpio.
+- `tests/e2e/guardar.spec.ts`, en Chromium y Firefox (17 OK, 3 saltados): CA8 a CA11, CA13, CA14, CA15, CA17 y CA22, y el recorrido del tramo (T-24) con la comprobación de red. `anotar.spec.ts` y `notas.spec.ts` leen lo guardado con Ctrl+S.
+- Escritorio, build de release, 14 de 14 en 34 s:
+  - Guardar dos veces y Guardar como.
+  - Fichero bloqueado, de solo lectura y cambiado fuera.
+  - Contraseña.
+  - El PDF de 1.000 páginas.
+  - Caída del Worker con cambios.
+  - Cerrar la ventana con tres pestañas con cambios.
+  - La app matada tras escribir el temporal y tras renombrar.
+- Anexo (CA10): 2.226 B con el fixture y 10.555 B con el PDF de 1.000 páginas, igual en la web y en el escritorio.
+- Firma (CA11): válida, con 1.918 B añadidos tras la revisión firmada.
+
+**Abierto.**
+- `pnpm test` y `pnpm test:memoria`: los lanza el mantenedor.
+- A mano, con el material de `.arnes\manual-h2\`:
+  - el disco lleno (CA12);
+  - en Edge con `pnpm dev`, Ctrl+O con el selector y Ctrl+S en el mismo fichero;
+  - Edge y Adobe con `guardado.pdf` y `firmado-anotado.pdf` (T-28).
+- WebKit, solo en la CI.
+- En el escritorio, «Guardar como» no se prueba con un destino que aún no existe. D-01 solo deja escribir donde eligió el usuario, y con la respuesta sustituida la ruta tiene que ser un fichero abierto antes, como en H1. Ese caso, un destino nuevo, se prueba en la web (Chromium, OPFS).
+
 ## 2026-12-14 — H2, tramo 2: notas y su editor
 
 **Hecho.**

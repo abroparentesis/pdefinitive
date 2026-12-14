@@ -2,14 +2,15 @@
 // Windows (WebView2), sobre el build de release (antes: `pnpm tauri build --no-bundle`).
 //   node tools/desktop-save-checks.mjs [--output .arnes/h2-desktop-save.json]
 // Todo sobre copias en una carpeta temporal y con una carpeta de datos temporal (nunca la del usuario).
-// El diálogo nativo de «Guardar como» se contesta de verdad, por UI Automation (escribe la ruta y pulsa
-// Guardar), para que Rust la reciba como la elige el usuario (D-01).
+// El diálogo nativo de «Guardar como» no se abre nunca: se sustituye por CDP la respuesta de la orden
+// `save_dialog` con una ruta de la carpeta temporal (CA9, como en H1). Nada se escribe fuera de ella.
 // Sesión principal (recargada con `?harness`):
 //   guardar (CA8, CA22)          Ctrl+S en el mismo fichero: anexo incremental, sin temporales; lo
 //                                creado y deshecho antes de guardar no llega al fichero (D-02)
 //   guardar-otra-vez (CA8)       otro cambio y Ctrl+S: el fichero empieza por el guardado anterior
-//   guardar-como (CA9)           Ctrl+Shift+S a un fichero nuevo: el original no cambia y la pestaña
-//                                pasa al nuevo
+//   guardar-como (CA9)           Ctrl+Shift+S, con la respuesta de save_dialog sustituida, a otro
+//                                fichero de la carpeta temporal: el original no cambia y la pestaña y el
+//                                reciente pasan al otro
 //   bloqueado (CA12)             otra app tiene el fichero abierto sin compartir: no se escribe, se
 //                                avisa, y al soltarlo se guarda
 //   solo-lectura (CA12)          fichero de solo lectura: no se escribe y se avisa
@@ -130,69 +131,42 @@ const powershell = (script, env = {}) =>
     windowsHide: true,
   });
 
-// Contesta el diálogo nativo de guardar de la app (proceso PD_PID) con la ruta PD_PATH. El diálogo se
-// encuentra por UI Automation; su campo «Nombre» (Edit 1001) y sus botones (Button 1, Guardar; 2,
-// Cancelar) son controles Win32 que no ofrecen los patrones de UI Automation: se escribe con
-// WM_SETTEXT y se pulsa con BM_CLICK. El diálogo se abre en la última carpeta del usuario: si la ruta
-// no se lee igual de vuelta, se pulsa Cancelar, nunca Guardar.
-const ANSWER_SAVE_DIALOG = `
-$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-Add-Type -Namespace PD -Name Win -MemberDefinition '
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, string l);
-[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessage(IntPtr h, int m, IntPtr w, System.Text.StringBuilder l);
-[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, int m, IntPtr w, IntPtr l);
-[DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-'
-$A = [System.Windows.Automation.AutomationElement]
-$scope = [System.Windows.Automation.TreeScope]
-function Find-Control($root, $class, $id) {
-  $c1 = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, $class)
-  $c2 = New-Object System.Windows.Automation.PropertyCondition($A::AutomationIdProperty, $id)
-  $root.FindFirst($scope::Descendants, (New-Object System.Windows.Automation.AndCondition($c1, $c2)))
-}
-$byPid = New-Object System.Windows.Automation.PropertyCondition($A::ProcessIdProperty, [int]$env:PD_PID)
-$byClass = New-Object System.Windows.Automation.PropertyCondition($A::ClassNameProperty, '#32770')
-$deadline = (Get-Date).AddSeconds(20)
-$dialog = $null
-while (-not $dialog -and (Get-Date) -lt $deadline) {
-  foreach ($w in $A::RootElement.FindAll($scope::Children, $byPid)) {
-    if ($w.Current.ClassName -eq '#32770') { $dialog = $w; break }
-    $inner = $w.FindFirst($scope::Children, $byClass)
-    if ($inner) { $dialog = $inner; break }
+/**
+ * «Guardar como» sin el diálogo nativo (CA9, como `d04-guardado` en H1): se sustituye por CDP la
+ * respuesta de la orden `save_dialog` (un POST a ipc.localhost) con `path`, una ruta de la carpeta
+ * temporal de la prueba; el diálogo real no llega a abrirse. `write_atomic` pasa sin tocar. D-01 solo
+ * deja escribir donde el usuario eligió: `path` es un fichero que la prueba abrió antes por argumento,
+ * como el que se elige en el diálogo para sustituirlo. Devuelve las órdenes que llegaron a la red.
+ */
+async function saveAsVia(page, path, trigger) {
+  const reached = [];
+  let answered = 0;
+  const onRequest = (request) => {
+    const m = /ipc\.localhost\/([\w|:-]+)/.exec(request.url());
+    if (m && request.method() === 'POST') reached.push(m[1]);
+  };
+  page.on('request', onRequest);
+  await page.route(/ipc\.localhost\/save_dialog/, (route) => {
+    answered++;
+    return route.fulfill({
+      status: 200,
+      headers: {
+        'Content-Type': 'application/json',
+        'Tauri-Response': 'ok',
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Expose-Headers': 'Tauri-Response',
+      },
+      body: JSON.stringify(path),
+    });
+  });
+  try {
+    await trigger();
+    await until(() => answered > 0 && reached.includes('write_atomic'), 15_000, 'Guardar como no escribió');
+    return reached.filter((c) => c === 'save_dialog' || c === 'write_atomic');
+  } finally {
+    page.off('request', onRequest);
+    await page.unroute(/ipc\.localhost\/save_dialog/);
   }
-  if (-not $dialog) { Start-Sleep -Milliseconds 200 }
-}
-if (-not $dialog) { Write-Output 'sin dialogo'; exit 2 }
-$edit = $null
-while (-not $edit -and (Get-Date) -lt $deadline) {
-  $edit = Find-Control $dialog 'Edit' '1001'
-  if (-not $edit) { Start-Sleep -Milliseconds 200 }
-}
-$save = Find-Control $dialog 'Button' '1'
-$cancel = Find-Control $dialog 'Button' '2'
-if (-not $edit -or -not $save -or -not $cancel) { Write-Output 'sin campo o sin botones'; exit 3 }
-$hEdit = [IntPtr]$edit.Current.NativeWindowHandle
-$hDialog = [IntPtr]$dialog.Current.NativeWindowHandle
-[void][PD.Win]::SendMessage($hEdit, 0x000C, [IntPtr]::Zero, $env:PD_PATH)
-$read = New-Object System.Text.StringBuilder 2048
-[void][PD.Win]::SendMessage($hEdit, 0x000D, [IntPtr]2048, $read)
-$button = if ($read.ToString() -eq $env:PD_PATH) { $save } else { $cancel }
-[void][PD.Win]::PostMessage([IntPtr]$button.Current.NativeWindowHandle, 0x00F5, [IntPtr]::Zero, [IntPtr]::Zero)
-$deadline = (Get-Date).AddSeconds(10)
-while ([PD.Win]::IsWindow($hDialog) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 100 }
-if ([PD.Win]::IsWindow($hDialog)) { Write-Output 'el dialogo sigue abierto'; exit 4 }
-if ($button -eq $cancel) { Write-Output "ruta no escrita: [$($read.ToString())]"; exit 5 }
-Write-Output 'ok'
-`;
-
-async function answerSaveDialog(app, path) {
-  const child = powershell(ANSWER_SAVE_DIALOG, { PD_PID: String(app.pid), PD_PATH: path });
-  let out = '';
-  child.stdout.on('data', (d) => (out += d));
-  child.stderr.on('data', (d) => (out += d));
-  const code = await new Promise((r) => child.on('exit', r));
-  assert(code === 0, `diálogo de guardar: ${out.trim()} (código ${code})`);
 }
 
 // Abre el fichero PD_PATH sin compartir (como otra app que lo tiene abierto) hasta que se la mate.
@@ -279,6 +253,20 @@ async function checks() {
       }
       await until(async () => (await activeName()) === basename(path), 15_000, `${basename(path)} activa`);
       await painted();
+    };
+    /**
+     * Un destino de «Guardar como» en la carpeta temporal: un PDF que se abre por argumento (así D-01
+     * deja escribir en él, como en el que se elige en el diálogo para sustituirlo) y se cierra.
+     */
+    const prepareTarget = async (name) => {
+      const path = copy(join(FIXTURES, 'varias-paginas.pdf'), name);
+      await openFile(path);
+      await page
+        .locator('.tab', { has: tab(name) })
+        .locator('.tab-close')
+        .click();
+      await until(async () => (await tab(name).count()) === 0, 5000, `no se cerró ${name}`);
+      return path;
     };
     /** Selecciona arrastrando el ratón un trozo de la capa de texto y lo marca con `key`. */
     const mark = async (number, text, key) => {
@@ -368,11 +356,13 @@ async function checks() {
     });
 
     await check('guardar-como', 'CA9', async () => {
+      const target = await prepareTarget('a-copia.pdf');
+      await tab('a.pdf').click();
+      await until(async () => (await activeName()) === 'a.pdf', 5000, 'a.pdf');
       const before = sha(a);
-      const target = join(work, 'a-copia.pdf');
       await mark(1, LINE(4), 'x');
-      await page.keyboard.press('Control+Shift+S');
-      await answerSaveDialog(app, target);
+      const reached = await saveAsVia(page, target, () => page.keyboard.press('Control+Shift+S'));
+      assert(reached.join() === 'save_dialog,write_atomic', `órdenes: ${reached}`);
       await until(
         async () => (await activeName()) === 'a-copia.pdf',
         15_000,
@@ -389,7 +379,7 @@ async function checks() {
       assert(temps().length === 0, `temporales: ${temps()}`);
       const recent = await page.evaluate(() => window.__TAURI_INTERNALS__.invoke('recent_files'));
       assert(basename(recent[0]?.key ?? '') === 'a-copia.pdf', `recientes: ${JSON.stringify(recent[0])}`);
-      return { original_unchanged: true };
+      return { original_unchanged: true, reached };
     });
 
     await check('bloqueado', 'CA12', async () => {
@@ -433,6 +423,7 @@ async function checks() {
     });
 
     await check('cambiado-fuera', 'CA12, CA13', async () => {
+      const target = await prepareTarget('d-copia.pdf');
       const d = copy(join(FIXTURES, 'texto.pdf'), 'd.pdf');
       await openFile(d);
       await mark(1, KNOWN_LINE, 'h');
@@ -446,9 +437,7 @@ async function checks() {
       assert(await dirty(), 'se perdieron los cambios');
       const entry = failure('cambiado-fuera', 'CA12, CA13', d, before);
       // Su acción, «Guardar como…», guarda en otro fichero.
-      const target = join(work, 'd-copia.pdf');
-      await notice.locator('.notice-action').click();
-      await answerSaveDialog(app, target);
+      await saveAsVia(page, target, () => notice.locator('.notice-action').click());
       await until(
         async () => (await activeName()) === 'd-copia.pdf',
         15_000,
