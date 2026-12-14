@@ -16,11 +16,16 @@
 // - anotado.pdf: dos páginas de texto con anotaciones «de otro lector» (spec 002, CA6): un Highlight,
 //   un Underline y un StrikeOut (este sin /NM) sobre líneas conocidas, una nota Text con su Popup, un
 //   FreeText y un enlace. Todas con su /AP, /T y /M fijos.
+// - firmado.pdf: una página de texto con una firma adbe.pkcs7.detached (spec 002, CA11), sin DocMDP,
+//   hecha con el certificado de prueba autofirmado firma-prueba.crt.pem (RSA 2.048, SHA-256). La clave
+//   privada se genera en memoria con una semilla fija y no se escribe nunca: en fixtures/ van solo el
+//   certificado y el PDF firmado.
 // Importarlo no escribe nada: solo lanzado como script.
 import { createCipheriv, createHash } from 'node:crypto';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import forge from 'node-forge';
 import {
   PDFArray,
   PDFDict,
@@ -53,9 +58,15 @@ const md5 = (...parts) => {
 const fixedId = (name) => md5(`pdefinitive-fixture:${name}`);
 export const FIXED_IDS = Object.freeze(
   Object.fromEntries(
-    ['contrasena.pdf', 'indice.pdf', 'enlaces.pdf', 'texto.pdf', 'sin-texto.pdf', 'anotado.pdf'].map(
-      (name) => [name, fixedId(name).toString('hex')],
-    ),
+    [
+      'contrasena.pdf',
+      'indice.pdf',
+      'enlaces.pdf',
+      'texto.pdf',
+      'sin-texto.pdf',
+      'anotado.pdf',
+      'firmado.pdf',
+    ].map((name) => [name, fixedId(name).toString('hex')]),
   ),
 );
 
@@ -718,6 +729,153 @@ async function annotated() {
   return pdf.save({ useObjectStreams: false });
 }
 
+// --- firmado.pdf (spec 002, CA11; tasks.md, T-16) ---
+
+/** Texto de firmado.pdf: [altura en puntos desde abajo, texto]. La segunda línea se anota en CA11. */
+export const SIGNED = Object.freeze({
+  lines: Object.freeze([
+    [770, 'Documento firmado de prueba'],
+    [740, 'Esta línea se resalta después de firmar.'],
+    [716, 'La firma cubre esta revisión entera.'],
+  ]),
+  subject: 'Pdefinitive (solo pruebas)',
+  /** Fecha de la firma (y de su /M), fija: el PDF sale igual en cada generación. */
+  date: new Date('2026-01-01T12:00:00Z'),
+});
+
+/** Hueco de /Contents para la firma CMS, en bytes (el doble en hexadecimal). */
+const SIGNATURE_SPACE = 8192;
+/** Valor de relleno de /ByteRange antes de saber los desplazamientos: 10 cifras, como el más largo. */
+const BYTE_RANGE_PLACEHOLDER = 9_999_999_999;
+
+/** Generador de aleatorios con semilla fija: la clave sale igual en cada generación (comprobado:
+ *  la misma huella en dos procesos), en 1 s, sin escribirla nunca. Con `prng`, forge no usa la
+ *  generación nativa de Node, que no es reproducible. */
+function seededRandom() {
+  const prng = forge.random.createInstance();
+  let counter = 0;
+  prng.seedFileSync = (needed) => {
+    let out = '';
+    while (out.length < needed) {
+      out += createHash('sha256').update(`pdefinitive-firma-prueba:${counter++}`).digest('binary');
+    }
+    return out.slice(0, needed);
+  };
+  return prng;
+}
+
+/** La clave y el certificado de prueba, una vez por proceso y solo en memoria. */
+let signingIdentity = null;
+function testIdentity() {
+  if (signingIdentity) return signingIdentity;
+  const keys = forge.pki.rsa.generateKeyPair({
+    bits: 2048,
+    e: 0x10001,
+    prng: seededRandom(),
+    algorithm: 'PRIMEINC',
+  });
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = keys.publicKey;
+  cert.serialNumber = '01';
+  cert.validity.notBefore = new Date('2026-01-01T00:00:00Z');
+  cert.validity.notAfter = new Date('2036-01-01T00:00:00Z');
+  const name = [
+    { name: 'commonName', value: SIGNED.subject },
+    { name: 'organizationName', value: 'Pdefinitive' },
+  ];
+  cert.setSubject(name);
+  cert.setIssuer(name);
+  cert.setExtensions([
+    { name: 'basicConstraints', cA: false },
+    { name: 'keyUsage', digitalSignature: true, nonRepudiation: true },
+  ]);
+  cert.sign(keys.privateKey, forge.md.sha256.create()); // PKCS#1 v1.5: determinista
+  signingIdentity = { key: keys.privateKey, cert };
+  return signingIdentity;
+}
+
+/** El certificado de prueba en PEM (fixtures/firma-prueba.crt.pem), con LF: git lo guarda así
+ *  (.gitattributes) y el test compara lo generado con lo de fixtures/ en cada sistema. */
+const testCertificatePem = () =>
+  Buffer.from(forge.pki.certificateToPem(testIdentity().cert).replace(/\r\n/g, '\n'), 'latin1');
+
+/** Firma CMS separada (adbe.pkcs7.detached) de `content`, con SHA-256 y la fecha fija. */
+function detachedSignature(content) {
+  const { key, cert } = testIdentity();
+  const p7 = forge.pkcs7.createSignedData();
+  p7.content = forge.util.createBuffer(content.toString('binary'));
+  p7.addCertificate(cert);
+  p7.addSigner({
+    key,
+    certificate: cert,
+    digestAlgorithm: forge.pki.oids.sha256,
+    authenticatedAttributes: [
+      { type: forge.pki.oids.contentType, value: forge.pki.oids.data },
+      { type: forge.pki.oids.messageDigest },
+      { type: forge.pki.oids.signingTime, value: SIGNED.date },
+    ],
+  });
+  p7.sign({ detached: true });
+  return Buffer.from(forge.asn1.toDer(p7.toAsn1()).getBytes(), 'binary');
+}
+
+/**
+ * Una página de texto con un campo de firma y su firma, sin DocMDP (se permiten cambios posteriores).
+ * pdf-lib escribe el documento con huecos en /ByteRange y /Contents; después se ponen los
+ * desplazamientos (con el mismo número de bytes) y la firma de todo menos /Contents.
+ */
+async function signed() {
+  const pdf = await fixedDocument('Pdefinitive: fixture firmado');
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const page = pdf.addPage(A4);
+  SIGNED.lines.forEach(([y, text], k) => page.drawText(text, { x: 72, y, size: k === 0 ? 20 : 14, font }));
+  const { context } = pdf;
+  const signature = context.register(
+    context.obj({
+      Type: 'Sig',
+      Filter: 'Adobe.PPKLite',
+      SubFilter: 'adbe.pkcs7.detached',
+      ByteRange: [0, BYTE_RANGE_PLACEHOLDER, BYTE_RANGE_PLACEHOLDER, BYTE_RANGE_PLACEHOLDER],
+      Contents: PDFHexString.of('0'.repeat(SIGNATURE_SPACE * 2)),
+      Name: PDFString.of(SIGNED.subject),
+      Reason: PDFString.of('Fixture de prueba de Pdefinitive'),
+      M: PDFString.fromDate(SIGNED.date),
+    }),
+  );
+  const field = context.register(
+    context.obj({
+      Type: 'Annot',
+      Subtype: 'Widget',
+      FT: 'Sig',
+      T: PDFString.of('Firma1'),
+      Rect: [0, 0, 0, 0],
+      F: 132, // Print y Locked
+      V: signature,
+      P: page.ref,
+    }),
+  );
+  page.node.addAnnot(field);
+  pdf.catalog.set(PDFName.of('AcroForm'), context.obj({ Fields: [field], SigFlags: 3 }));
+  setId(pdf, 'firmado.pdf');
+  const bytes = Buffer.from(await pdf.save({ useObjectStreams: false }));
+
+  const text = bytes.toString('latin1');
+  const hole = `<${'0'.repeat(SIGNATURE_SPACE * 2)}>`;
+  const start = text.indexOf(hole);
+  const range = `[ 0 ${BYTE_RANGE_PLACEHOLDER} ${BYTE_RANGE_PLACEHOLDER} ${BYTE_RANGE_PLACEHOLDER} ]`;
+  const at = text.indexOf(range);
+  if (start < 0 || text.indexOf(hole, start + 1) >= 0 || at < 0 || text.indexOf(range, at + 1) >= 0)
+    throw new Error('firmado.pdf: no se encuentran los huecos de la firma');
+  const end = start + hole.length;
+  // Mismo número de bytes que el hueco: los espacios que sobran, antes del corchete.
+  const actual = `[ 0 ${start} ${end} ${bytes.length - end}`.padEnd(range.length - 1, ' ') + ']';
+  bytes.write(actual, at, 'latin1');
+  const signatureDer = detachedSignature(Buffer.concat([bytes.subarray(0, start), bytes.subarray(end)]));
+  if (signatureDer.length > SIGNATURE_SPACE) throw new Error('firmado.pdf: la firma no cabe en /Contents');
+  bytes.write(signatureDer.toString('hex').toUpperCase(), start + 1, 'latin1');
+  return new Uint8Array(bytes);
+}
+
 /** Bytes de cada fixture, por nombre. No escribe nada. */
 export async function buildFixtures() {
   return {
@@ -729,6 +887,8 @@ export async function buildFixtures() {
     'texto.pdf': await withText(),
     'sin-texto.pdf': await withoutText(),
     'anotado.pdf': await annotated(),
+    'firmado.pdf': await signed(),
+    'firma-prueba.crt.pem': new Uint8Array(testCertificatePem()),
   };
 }
 

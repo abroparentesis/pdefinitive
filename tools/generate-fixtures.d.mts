@@ -25,5 +25,11 @@ export const ANNOTATED: Readonly<{
   popupRect: readonly [number, number, number, number];
   freeTextRect: readonly [number, number, number, number];
 }>;
+/** Texto, firmante y fecha de firmado.pdf (spec 002, CA11). */
+export const SIGNED: Readonly<{
+  lines: readonly (readonly [number, string])[];
+  subject: string;
+  date: Date;
+}>;
 /** Bytes de cada fixture, por nombre, sin escribir nada en disco. */
 export function buildFixtures(): Promise<Record<string, Uint8Array>>;

@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
@@ -29,6 +29,15 @@ describe('fixture generator', () => {
       const committed = readFileSync(join(FIXTURES, name));
       expect(committed.equals(Buffer.from(bytes)), `${name}: fixtures/ al día`).toBe(true);
     }
+  });
+
+  test('fixtures/ holds no private key (T-16): only the test certificate and the signed PDF', () => {
+    for (const name of readdirSync(FIXTURES)) {
+      const text = readFileSync(join(FIXTURES, name)).toString('latin1');
+      expect(text, name).not.toContain('PRIVATE KEY');
+    }
+    const pem = readFileSync(join(FIXTURES, 'firma-prueba.crt.pem'), 'latin1');
+    expect(pem.match(/-----BEGIN [A-Z ]+-----/g)).toEqual(['-----BEGIN CERTIFICATE-----']);
   });
 
   test('varias-paginas.pdf has no /ID (fallback identity path)', async () => {
