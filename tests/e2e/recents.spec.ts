@@ -1,6 +1,7 @@
 // T-13 y T-27 (spec 001): recientes y posición. CA12 en la web, con el zum.
 import { type Page } from '@playwright/test';
 import {
+  chooseFile,
   expect,
   fixtureCopy,
   openPainted,
@@ -45,7 +46,7 @@ test('CA12: page 3, close the tab and reload: first in recents, and it reopens o
   await expect(recent.nth(1)).toContainText('otro.pdf');
 
   // En la web, un reciente abre el diálogo; al elegir ese documento vuelve a su posición.
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), recent.first().click()]);
+  const chooser = await chooseFile(page, () => recent.first().click());
   await chooser.setFiles(file);
   await waitPainted(page, 3);
   await expect.poll(async () => Math.abs((await scrollTop(page)) - top)).toBeLessThanOrEqual(1);
@@ -71,7 +72,7 @@ test('CA12: page 3 at 150 %, close and reload: it reopens on page 3 at 150 %', a
   await page.reload();
 
   const recent = page.getByRole('list', { name: 'Recientes' }).getByRole('button');
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), recent.first().click()]);
+  const chooser = await chooseFile(page, () => recent.first().click());
   await chooser.setFiles(file);
   await waitPainted(page, 3);
   await expect(zoomButton(page)).toHaveText('150 %');
@@ -124,7 +125,7 @@ test('CA12: in a narrow window (zoom follows the width) the position survives re
   await expect.poll(() => storedPage(page, 'varias-paginas.pdf')).toBe(4);
 
   const recent = page.getByRole('list', { name: 'Recientes' }).getByRole('button').first();
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), recent.click()]);
+  const chooser = await chooseFile(page, () => recent.click());
   await chooser.setFiles(file);
   await waitPainted(page, 5);
   await expect.poll(async () => Math.abs((await placeOf(5)) - fraction)).toBeLessThan(0.005);

@@ -1,5 +1,5 @@
 import { join } from 'node:path';
-import { FIXTURES, expect, openPdf, test, waitPainted } from './base';
+import { FIXTURES, chooseFile, expect, newAppContext, openPdf, test, waitPainted } from './base';
 
 test('CA4: a corrupt PDF shows an error and another one opens afterwards', async ({ page }) => {
   await page.goto('/');
@@ -14,14 +14,13 @@ test('CA4: a corrupt PDF shows an error and another one opens afterwards', async
 });
 
 test('CA4: the notice is translated (en)', async ({ browser }) => {
-  const context = await browser.newContext({ locale: 'en-US' });
+  const context = await newAppContext(browser, { locale: 'en-US' });
   try {
     const page = await context.newPage();
     await page.goto('/');
-    const [chooser] = await Promise.all([
-      page.waitForEvent('filechooser'),
+    const chooser = await chooseFile(page, () =>
       page.getByRole('button', { name: 'Open…', exact: true }).click(),
-    ]);
+    );
     await chooser.setFiles(join(FIXTURES, 'corrupto.pdf'));
     await expect(page.getByRole('alert')).toContainText('Could not open “corrupto.pdf”');
   } finally {

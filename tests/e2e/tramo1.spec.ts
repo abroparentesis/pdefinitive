@@ -6,6 +6,7 @@ import { type Page } from '@playwright/test';
 import { ariaCombo, combosOf, type Action } from '../../src/ui/shortcuts';
 import { FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
 import {
+  chooseFile,
   dropFile,
   expect,
   fixtureCopy,
@@ -34,7 +35,7 @@ test('tramo 1, web: empty screen, dialog, drop, password, tabs, reload, recents 
   expect((await tabState(page)).names).toEqual([]);
 
   // 2. Diálogo, con el atajo de abrir.
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), press(page, 'open')]);
+  const chooser = await chooseFile(page, () => press(page, 'open'));
   await chooser.setFiles(file);
   await waitPainted(page, 1);
   await expect(viewer(page)).toBeFocused();
@@ -74,7 +75,7 @@ test('tramo 1, web: empty screen, dialog, drop, password, tabs, reload, recents 
   await expect(recent.nth(1)).toContainText('pág. 3 de 12');
 
   // 7. Reabrir desde recientes: en la web, por el diálogo, y vuelve a su posición.
-  const [again] = await Promise.all([page.waitForEvent('filechooser'), recent.nth(1).click()]);
+  const again = await chooseFile(page, () => recent.nth(1).click());
   await again.setFiles(file);
   await waitPainted(page, 3);
   await expect

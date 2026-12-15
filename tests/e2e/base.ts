@@ -9,7 +9,17 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import { test as base, expect, type Locator, type Page } from '@playwright/test';
+import {
+  test as base,
+  errors,
+  expect,
+  type Browser,
+  type BrowserContext,
+  type BrowserContextOptions,
+  type FileChooser,
+  type Locator,
+  type Page,
+} from '@playwright/test';
 import type { Engine, SaveChange } from '../../src/engine/engine';
 import type { Platform } from '../../src/platform/platform';
 import type { Action } from '../../src/ui/shortcuts';
@@ -35,14 +45,9 @@ export const test = base.extend<{ requests: string[]; tmp: string; openPicker: v
     await use(dir);
     rmSync(dir, { recursive: true, force: true });
   },
-  // Playwright no contesta el selector de abrir de File System Access (no le llega como
-  // `filechooser`): sin él, Chromium abre con el <input>, como Firefox. Guardar en el sitio se prueba
-  // con un handle del OPFS (`useOpfs`, spec 002).
   openPicker: [
     async ({ context }, use) => {
-      await context.addInitScript(() => {
-        Object.defineProperty(window, 'showOpenFilePicker', { value: undefined, configurable: true });
-      });
+      await hideOpenPicker(context);
       await use();
     },
     { auto: true },
@@ -74,6 +79,48 @@ export const test = base.extend<{ requests: string[]; tmp: string; openPicker: v
   ],
 });
 export { expect };
+
+/**
+ * Playwright no contesta el selector de abrir de File System Access (no le llega como `filechooser`):
+ * sin él, Chromium abre con el <input>, como Firefox. Guardar en el sitio se prueba con un handle del
+ * OPFS (`useOpfs`, spec 002). Va en el contexto de cada test (fixture `openPicker`) y en los que crea
+ * un test por su cuenta (`newAppContext`).
+ */
+export async function hideOpenPicker(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    Object.defineProperty(window, 'showOpenFilePicker', { value: undefined, configurable: true });
+  });
+}
+
+/** Contexto propio de un test (otro idioma, otro navegador), con la sustitución del selector de abrir
+ *  del contexto común. */
+export async function newAppContext(
+  browser: Browser,
+  options: BrowserContextOptions = {},
+): Promise<BrowserContext> {
+  const context = await browser.newContext(options);
+  await hideOpenPicker(context);
+  return context;
+}
+
+/** Plazo del selector de ficheros: llega en menos de un segundo, o no llega nunca (sin la sustitución
+ *  del selector de abrir, Chromium abre el de File System Access y el test esperaba hasta su plazo). */
+export const CHOOSER_TIMEOUT_MS = 20_000;
+
+/** Lanza `trigger` y devuelve el selector de ficheros que abre; si no llega, falla con un mensaje
+ *  claro a los CHOOSER_TIMEOUT_MS. */
+export async function chooseFile(page: Page, trigger: () => Promise<unknown>): Promise<FileChooser> {
+  const chooser = page.waitForEvent('filechooser', { timeout: CHOOSER_TIMEOUT_MS }).catch((error) => {
+    if (!(error instanceof errors.TimeoutError)) throw error;
+    throw new Error(
+      'el selector de ficheros no respondió: ¿falta la sustitución del arnés? ' +
+        `(${CHOOSER_TIMEOUT_MS / 1000} s; hideOpenPicker o newAppContext, tests/e2e/base.ts)`,
+      { cause: error },
+    );
+  });
+  const [opened] = await Promise.all([chooser, trigger()]);
+  return opened;
+}
 
 /**
  * Etiqueta de los tests que miden un tiempo de reloj: un plazo o el hueco más largo entre fotogramas.
@@ -118,7 +165,7 @@ export async function openPdf(
       await page.getByRole('menuitem', { name: /^Abrir…/ }).click();
     } else await page.keyboard.press('Control+O');
   };
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), trigger()]);
+  const chooser = await chooseFile(page, trigger);
   await chooser.setFiles(path);
 }
 

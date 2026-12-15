@@ -5,7 +5,7 @@
 import { type Page } from '@playwright/test';
 import { bitmapSize, type Size } from '../../src/engine/engine';
 import { computeLayout } from '../../src/ui/viewer/layout';
-import { expect, fixtureCopy, openPainted, test, type HarnessWindow } from './base';
+import { expect, fixtureCopy, newAppContext, openPainted, test, type HarnessWindow } from './base';
 
 // Con 800 px de ancho, ajustar al ancho deja el A4 del fixture en ~95 % (1,27 px CSS por punto;
 // 100 % = 4/3): por debajo del tope de la base (8,5 MP) también con devicePixelRatio 2.
@@ -180,7 +180,7 @@ test('CA4: an A4 at 150 % with devicePixelRatio 2, the largest page of the defau
     args: ['--force-device-scale-factor=2', '--window-size=1800,900'],
   });
   try {
-    const context = await browser.newContext({
+    const context = await newAppContext(browser, {
       viewport: null,
       deviceScaleFactor: undefined,
       locale: 'es-ES',
@@ -214,7 +214,7 @@ test('CA4: with the real Windows scale (125 %, 150 %), what is on screen is the 
     const browser = await playwright.chromium.launch({ args: [`--force-device-scale-factor=${factor}`] });
     try {
       // Sin viewport ni escala emulados (el proyecto los trae por defecto).
-      const context = await browser.newContext({
+      const context = await newAppContext(browser, {
         viewport: null,
         deviceScaleFactor: undefined,
         locale: 'es-ES',

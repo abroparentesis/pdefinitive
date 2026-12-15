@@ -9,6 +9,7 @@ import { ACTIONS, ariaCombo, combosOf, type Action } from '../../src/ui/shortcut
 import { FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
 import {
   H2_ACTIONS,
+  chooseFile,
   copied,
   dragAcross,
   dropFile,
@@ -86,7 +87,7 @@ test('H1, web (CA16): empty screen, drop with password and dialog, index, thumbn
   await password.getByLabel('Contraseña').press('Enter');
   await expect(password).toHaveCount(0);
   await waitPainted(page, 1);
-  const [chooser] = await Promise.all([page.waitForEvent('filechooser'), press('open')]);
+  const chooser = await chooseFile(page, () => press('open'));
   await chooser.setFiles(indice);
   // Hasta que no está la pestaña nueva, la página 1 pintada es la del otro PDF.
   await expect
@@ -210,10 +211,7 @@ test('H1, web (CA16): empty screen, drop with password and dialog, index, thumbn
   expect(await barColor(page)).toBe(DARK_SURFACE);
 
   // 10. Reabrir desde recientes (en la web, por el diálogo): en su posición, invertido.
-  const [again] = await Promise.all([
-    page.waitForEvent('filechooser'),
-    recent.filter({ hasText: 'indice.pdf' }).click(),
-  ]);
+  const again = await chooseFile(page, () => recent.filter({ hasText: 'indice.pdf' }).click());
   await again.setFiles(indice);
   await waitPainted(page, 7);
   await expect
