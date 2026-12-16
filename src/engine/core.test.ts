@@ -15,7 +15,7 @@ import {
   TEXT_LINES,
   linkRect,
 } from '../../tools/generate-fixtures.mjs';
-import { appendRevision, verifySignatures } from '../../tools/verify-signature.mjs';
+import { verifySignatures } from '../../tools/verify-signature.mjs';
 import { netChanges, saveChangesOf, type Created, type Step } from '../ui/annotations/history';
 import { Core, subtypeName, type RgbaBitmap } from './core';
 import { EngineError, type NewAnnotation, type OutlineItem, type SaveChange } from './protocol';
@@ -1232,7 +1232,7 @@ describe('saving from a separate document (spec 002, D-02, T-17)', () => {
     ]);
     core.close(id);
     expect(prefixIntact(original, saved)).toBe(true);
-    const [signature, ...others] = verifySignatures(saved, {
+    const [signature, ...others] = await verifySignatures(saved, {
       certificate: readFileSync(join(ROOT, 'fixtures', 'firma-prueba.crt.pem')),
     });
     expect(others).toEqual([]);
@@ -1421,25 +1421,5 @@ describe('saving from a separate document (spec 002, D-02, T-17)', () => {
     );
     core.close(id);
     expect(codeOf(() => core.saveChanges(id, [{ kind: 'delete', page: 0, key: 'nm:x' }]))).toBe('document');
-  });
-
-  test('a signed file stays verifiable after two saves (two appended revisions)', () => {
-    // Verificador y anexo escrito a mano, como lo añadiría otro lector: la firma sigue válida.
-    const signed = appendRevision(readFixture('firmado.pdf'), 'Otra revisión');
-    expect(verifySignatures(signed)[0].valid).toBe(true);
-    const { id } = core.open(new Uint8Array(signed));
-    const saved = core.saveChanges(id, [
-      {
-        kind: 'create',
-        page: 0,
-        annotation: {
-          subtype: 'Text',
-          name: 'pdefinitive-tercera',
-          rect: { left: 400, bottom: 700, right: 420, top: 720 },
-        },
-      },
-    ]);
-    core.close(id);
-    expect(verifySignatures(saved)[0].valid).toBe(true);
   });
 });

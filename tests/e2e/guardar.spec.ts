@@ -6,7 +6,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { FIXTURE_PASSWORD, KNOWN_LINE, SIGNED } from '../../tools/generate-fixtures.mjs';
-import { verifySignatures } from '../../tools/verify-signature.mjs';
+import { checkAnnexes, verifySignatures } from '../../tools/verify-signature.mjs';
 import {
   LINE,
   PDFJS_FONTS,
@@ -95,6 +95,11 @@ test('CA8, CA10 (fixture), CA15 and CA22: Ctrl+S and Save in the menu write the 
   const annex = first.length - original.length;
   recordFigure(browserName, 'ca10-anexo-fixture', { original: original.length, saved: first.length, annex });
   expect(annex).toBeLessThan(16 * 1024);
+  // D-02: solo lo que cambió, y en su propia línea (texto.pdf termina en «%%EOF» sin salto).
+  expect(String.fromCharCode(...first.slice(original.length - 5, original.length + 1))).toBe('%%EOF\n');
+  const { objects, problems } = await checkAnnexes(first, original.length);
+  expect(problems).toEqual([]);
+  expect(objects.map((o) => o.kind).sort()).toEqual(['Highlight', 'apariencia', 'página']);
   expect((await annotationsIn(first))[0].map((a) => a.subtype)).toEqual(['Highlight']);
   // CA22: tras guardar no queda nada que deshacer.
   expect(await history(page)).toEqual({ undo: 0, redo: 0 });
@@ -191,9 +196,12 @@ test('CA9: Save as writes to the new destination; the original keeps its hash; t
     // Lo siguiente se guarda en la copia.
     await dragLine(page, 1, LINE(2));
     await page.keyboard.press('u');
+    // Ctrl+S seguido, con la marca aún creándose: el punto puede no haber salido, así que se espera al fichero.
     await page.keyboard.press('Control+S');
+    await expect
+      .poll(async () => (await annotationsIn((await opfsBytes(page, 'copia.pdf'))!))[0].length)
+      .toBe(2);
     await expect(unsaved(page)).toHaveCount(0);
-    expect((await annotationsIn((await opfsBytes(page, 'copia.pdf'))!))[0]).toHaveLength(2);
     expect(sha256((await opfsBytes(page, 'texto.pdf'))!)).toBe(sha256(original));
   } else {
     const [download] = await Promise.all([
@@ -309,16 +317,23 @@ test('CA11 and CA4: the signed fixture with a highlight and its note, saved by O
   await page.keyboard.press('n');
   await expect(noteField(page)).toBeFocused();
   await page.keyboard.type('Nota después de firmar');
+  await expect(unsaved(page)).toBeVisible(); // la marca, creada antes de abrir el editor
   // Ctrl+S con el editor abierto: primero se aplica lo escrito.
   await page.keyboard.press('Control+S');
   await expect(noteEditor(page)).toHaveCount(0);
   await expect(unsaved(page)).toHaveCount(0);
   const saved = (await opfsBytes(page, 'firmado.pdf'))!;
-  const [signature, ...more] = verifySignatures(saved, { certificate });
+  const [signature, ...more] = await verifySignatures(saved, { certificate });
   expect(more).toEqual([]);
   expect(signature.problems).toEqual([]);
   expect(signature.valid).toBe(true);
   expect(signature.signedRevisionLength).toBe(original.length);
+  expect(signature.annexObjects.map((o) => o.kind).sort()).toEqual([
+    'Highlight',
+    'Popup',
+    'apariencia',
+    'página',
+  ]);
   recordFigure(browserName, 'ca11-firma', {
     valid: signature.valid,
     signedRevisionLength: signature.signedRevisionLength,

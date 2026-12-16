@@ -33,6 +33,7 @@ import {
   type Size,
   type TextRun,
 } from './protocol';
+import { buildAnnex, type AnnexChange } from './annex';
 import { findAll, foldPage, foldQuery } from './text';
 
 // Constantes de la API pública de PDFium (fpdfview.h, fpdf_annot.h, fpdf_save.h).
@@ -186,6 +187,14 @@ interface SavePlace {
   pageObject: number;
   target: AnnotPlace | null;
   popup: AnnotPlace | null;
+}
+
+/** Lo que tocaron los cambios en el documento aparte: lo que lleva el anexo y lo que se comprueba. */
+interface Touched {
+  /** `null`: no se sabe (una página sin número de objeto), y va todo lo que escriba PDFium. */
+  annex: AnnexChange | null;
+  /** Números de objeto de las anotaciones de cada página tocada, por el de la página, en orden. */
+  annots: Map<number, number[]>;
 }
 
 interface OpenEntry {
@@ -470,7 +479,7 @@ export class Core {
   /**
    * Crea la anotación en una página cargada: la de la vista o, al guardar, la del documento aparte.
    * Con `unique`, comprueba antes que su `/NM` no está ya en la página. Al guardar no: leería todas las
-   * anotaciones de la página, y el guardado incremental reescribe todo lo leído (D-02).
+   * anotaciones de la página otra vez por cada una que se crea.
    */
   private createOn(
     pagePtr: number,
@@ -580,8 +589,9 @@ export class Core {
       throw new EngineError('operation', 'La nota tiene que ser un texto.');
   }
 
-  /** Aplica la edición a una anotación ya encontrada (no la cierra): en la vista o al guardar. */
-  private updateOn(pagePtr: number, annot: number, edit: AnnotationEdit): void {
+  /** Aplica la edición a una anotación ya encontrada (no la cierra): en la vista o al guardar. Devuelve
+   *  si le puso una `/AP` nueva. */
+  private updateOn(pagePtr: number, annot: number, edit: AnnotationEdit): boolean {
     const { color, contents } = edit;
     const scratch = this.alloc(32);
     try {
@@ -615,6 +625,8 @@ export class Core {
       if (mark) this.check(this.m.EPDFAnnot_GenerateAppearance(annot));
       else if (!this.m.EPDFAnnot_HasAppearanceStream(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL))
         this.setNoteAppearance(annot, this.rectOf(annot, scratch));
+      else return false;
+      return true;
     } finally {
       this.free(scratch);
     }
@@ -1456,12 +1468,12 @@ export class Core {
    * guardados, intactos, al principio) y está comprobado: abre y, si el original estaba cifrado, sigue
    * cifrado con la misma contraseña; si no, da `encryption` y ningún byte (CA14).
    *
-   * El guardado incremental de PDFium reescribe todo objeto que el documento haya leído (medido: con
-   * la página cargada por su índice, una anotación en la página 1.000 del PDF de 1.000 páginas añadía
-   * 169 KB, los diccionarios de todas las páginas anteriores). Por eso la página se carga por su número
-   * de objeto, y lo que se edita o se borra, por su índice en `/Annots`, comprobado con su número de
-   * objeto: las demás anotaciones de la página no se leen ni se reescriben. Las dos cosas se sacan del
-   * documento de la vista, que se abrió con los mismos bytes.
+   * El guardado incremental de PDFium escribe todo objeto que el documento haya leído, haya cambiado o
+   * no. El anexo se rehace con solo lo que tocaron los cambios (`annex.ts`): las anotaciones nuevas o
+   * editadas, sus apariencias, sus `Popup` y la página cuyo `/Annots` cambia. La página se carga por su
+   * número de objeto, para no leer las anteriores (en la página 1.000 eran 169 KB que escribir y
+   * descartar), y lo que se edita o se borra se busca por su índice en `/Annots`, comprobado con su
+   * número de objeto. Las dos cosas se sacan del documento de la vista, abierto con los mismos bytes.
    */
   saveChanges(
     id: DocumentId,
@@ -1473,14 +1485,67 @@ export class Core {
     // Sin cambios, nada que añadir: el fichero tal como está guardado.
     if (changes.length === 0) return this.heap().slice(entry.data, entry.data + entry.size);
     const places = changes.map((change) => this.placeOf(entry.doc, change));
-    const encrypted = this.m.EPDF_IsEncrypted(entry.doc);
-    const bytes = this.withFileDocument(entry, 'guardar', (doc) => {
-      changes.forEach((change, k) => this.applyToFile(doc, change, places[k]));
+    const { bytes, touched } = this.withFileDocument(entry, 'guardar', (doc) => {
+      const touched = this.applyAll(doc, changes, places);
       // Gancho de pruebas (CA14): un resultado sin el cifrado, para que la comprobación lo rechace.
-      return this.serialize(doc, test.breakEncryption ? FPDF_REMOVE_SECURITY : FPDF_INCREMENTAL);
+      if (test.breakEncryption) return { touched, bytes: this.serialize(doc, FPDF_REMOVE_SECURITY) };
+      const bytes = this.withSaved(doc, FPDF_INCREMENTAL, (saved) => {
+        const original = this.heap().subarray(entry.data, entry.data + entry.size);
+        const annex = buildAnnex(saved, original, touched.annex);
+        const out = new Uint8Array(original.length + annex.length);
+        out.set(original);
+        out.set(annex, original.length);
+        return out;
+      });
+      return { touched, bytes };
     });
-    this.checkSaved(entry, bytes, encrypted);
+    this.checkSaved(entry, bytes, touched);
     return bytes;
+  }
+
+  /** Aplica los cambios al documento aparte y dice qué objetos tocaron: las páginas, por su lista de
+   *  anotaciones antes y después; las anotaciones, las que no estaban y las editadas. */
+  private applyAll(doc: number, changes: readonly SaveChange[], places: readonly SavePlace[]): Touched {
+    const pageObjects = [...new Set(places.map((place) => place.pageObject))];
+    const known = pageObjects.every((object) => object > 0);
+    const list = () =>
+      new Map(known ? pageObjects.map((object) => [object, this.annotObjects(doc, object)]) : []);
+    const before = list();
+    const annotations = new Set<number>();
+    const sameAppearance = new Set<number>();
+    changes.forEach((change, k) => {
+      const newAppearance = this.applyToFile(doc, change, places[k]);
+      if (change.kind !== 'edit') return;
+      annotations.add(places[k].target!.object);
+      if (!newAppearance) sameAppearance.add(places[k].target!.object);
+    });
+    const annots = list();
+    const pages = new Set<number>();
+    for (const [page, numbers] of annots) {
+      const old = before.get(page)!;
+      if (numbers.join() !== old.join()) pages.add(page);
+      const had = new Set(old);
+      for (const num of numbers) if (!had.has(num)) annotations.add(num);
+    }
+    return { annex: known ? { pages, annotations, sameAppearance } : null, annots };
+  }
+
+  /** Números de objeto de las anotaciones de una página, dada por el suyo, en el orden de `/Annots`;
+   *  0 si una no lo tiene o no se lee. */
+  private annotObjects(doc: number, pageObject: number): number[] {
+    const pagePtr = this.m.EPDFDoc_LoadPageByObjectNumber(doc, pageObject);
+    if (!pagePtr) throw new EngineError('operation', 'PDFium no pudo cargar una página con cambios.');
+    try {
+      return Array.from({ length: this.m.FPDFPage_GetAnnotCount(pagePtr) }, (_, index) => {
+        const annot = this.m.FPDFPage_GetAnnot(pagePtr, index);
+        if (!annot) return 0;
+        const object = this.m.EPDFAnnot_GetObjectNumber(annot);
+        this.m.FPDFPage_CloseAnnot(annot);
+        return Math.max(0, object);
+      });
+    } finally {
+      this.m.FPDF_ClosePage(pagePtr);
+    }
   }
 
   /**
@@ -1541,36 +1606,33 @@ export class Core {
     };
   }
 
-  /** Aplica un cambio al documento aparte, en su página cargada por número de objeto. */
-  private applyToFile(doc: number, change: SaveChange, place: SavePlace): void {
+  /** Aplica un cambio al documento aparte, en su página cargada por número de objeto. Devuelve si la
+   *  anotación tiene una `/AP` nueva. */
+  private applyToFile(doc: number, change: SaveChange, place: SavePlace): boolean {
     const pagePtr = place.pageObject > 0 ? this.m.EPDFDoc_LoadPageByObjectNumber(doc, place.pageObject) : 0;
     const apply = (page: number) => {
       switch (change.kind) {
         case 'create':
           this.createOn(page, change.annotation, false);
-          return;
+          return true;
         case 'edit': {
           this.checkEdit(change.edit);
           const annot = this.annotAt(page, place.target!);
           try {
-            this.updateOn(page, annot, change.edit);
+            return this.updateOn(page, annot, change.edit);
           } finally {
             this.m.FPDFPage_CloseAnnot(annot);
           }
-          return;
         }
         case 'delete':
           this.removeFromFile(page, place);
-          return;
+          return false;
       }
     };
-    if (!pagePtr) {
-      // Sin número de objeto (no debería pasar): por su índice, que lee las páginas anteriores.
-      this.withDocPage(doc, change.page, apply);
-      return;
-    }
+    // Sin número de objeto (no debería pasar): por su índice, que lee las páginas anteriores.
+    if (!pagePtr) return this.withDocPage(doc, change.page, apply);
     try {
-      apply(pagePtr);
+      return apply(pagePtr);
     } finally {
       this.m.FPDF_ClosePage(pagePtr);
     }
@@ -1578,8 +1640,7 @@ export class Core {
 
   /**
    * Índice en `/Annots` de la anotación de ese número de objeto: primero el que tenía en la vista, que
-   * solo lee esa anotación; si ahí hay otra, la busca por su número, leyendo las anteriores (y el
-   * guardado las reescribirá iguales). -1 si no está.
+   * solo lee esa anotación; si ahí hay otra, la busca por su número. -1 si no está.
    */
   private indexIn(pagePtr: number, { object, index }: AnnotPlace): number {
     if (object <= 0) return -1;
@@ -1630,9 +1691,13 @@ export class Core {
   /**
    * Comprueba lo guardado antes de devolverlo: abre con la contraseña del documento y tiene páginas; si
    * el original estaba cifrado, sigue cifrado, y sin la contraseña no abre si antes la pedía (si no,
-   * `encryption`); y empieza por los bytes guardados, intactos (constitución §3).
+   * `encryption`); su tabla de referencias vale sin reconstruirla, si la del original valía; las
+   * páginas tocadas tienen sus anotaciones, con su apariencia; y empieza por los bytes guardados,
+   * intactos (constitución §3).
    */
-  private checkSaved(entry: OpenEntry, bytes: Uint8Array, encrypted: boolean): void {
+  private checkSaved(entry: OpenEntry, bytes: Uint8Array, touched: Touched): void {
+    const encrypted = this.m.EPDF_IsEncrypted(entry.doc);
+    const validTable = this.m.FPDF_DocumentHasValidCrossReferenceTable(entry.doc);
     const data = this.alloc(bytes.length);
     try {
       this.heap().set(bytes, data);
@@ -1641,7 +1706,14 @@ export class Core {
         throw new EngineError('not_a_pdf', `Lo guardado no abre (error ${this.m.FPDF_GetLastError()}).`);
       const pages = this.m.FPDF_GetPageCount(doc);
       const stillEncrypted = this.m.EPDF_IsEncrypted(doc);
-      this.m.FPDF_CloseDocument(doc);
+      let complete: boolean;
+      try {
+        complete =
+          (!validTable || this.m.FPDF_DocumentHasValidCrossReferenceTable(doc)) &&
+          this.hasAnnots(doc, touched);
+      } finally {
+        this.m.FPDF_CloseDocument(doc);
+      }
       if (pages <= 0) throw new EngineError('not_a_pdf', 'Lo guardado no tiene páginas.');
       if (encrypted) {
         const lost = () =>
@@ -1661,9 +1733,33 @@ export class Core {
       for (let i = 0; intact && i < entry.size; i++) intact = heap[entry.data + i] === bytes[i];
       if (!intact)
         throw new EngineError('operation', 'Lo guardado no empieza por el fichero tal como estaba.');
+      if (!complete) throw new EngineError('operation', 'A lo guardado le faltan anotaciones o referencias.');
     } finally {
       this.free(data);
     }
+  }
+
+  /** Si las páginas tocadas tienen en `doc` las anotaciones que les dejaron los cambios, y las nuevas o
+   *  editadas, su apariencia (un `Popup` no la lleva). */
+  private hasAnnots(doc: number, { annex, annots }: Touched): boolean {
+    for (const [pageObject, expected] of annots) {
+      if (this.annotObjects(doc, pageObject).join() !== expected.join()) return false;
+      const pagePtr = this.m.EPDFDoc_LoadPageByObjectNumber(doc, pageObject);
+      try {
+        for (const [index, num] of expected.entries()) {
+          if (!annex?.annotations.has(num)) continue;
+          const annot = this.m.FPDFPage_GetAnnot(pagePtr, index);
+          const ok =
+            this.m.FPDFAnnot_GetSubtype(annot) === FPDF_ANNOT_POPUP ||
+            this.m.EPDFAnnot_HasAppearanceStream(annot, FPDF_ANNOT_APPEARANCEMODE_NORMAL);
+          this.m.FPDFPage_CloseAnnot(annot);
+          if (!ok) return false;
+        }
+      } finally {
+        this.m.FPDF_ClosePage(pagePtr);
+      }
+    }
+    return true;
   }
 
   /** Solo para los tests del motor (core.test.ts): el documento de la vista serializado tal cual, para
@@ -1674,6 +1770,11 @@ export class Core {
   }
 
   private serialize(doc: number, flags: number): Uint8Array<ArrayBuffer> {
+    return this.withSaved(doc, flags, (saved) => saved.slice());
+  }
+
+  /** Lo que guarda PDFium, en la memoria del motor: vale hasta que `fn` vuelve. `fn` no reserva. */
+  private withSaved<T>(doc: number, flags: number, fn: (saved: Uint8Array) => T): T {
     const writer = this.m.PDFiumExt_OpenFileWriter();
     if (!writer) throw new EngineError('operation', 'Sin memoria para guardar.');
     try {
@@ -1683,7 +1784,7 @@ export class Core {
       const ptr = this.alloc(Math.max(1, size));
       try {
         this.m.PDFiumExt_GetFileWriterData(writer, ptr, size);
-        return this.heap().slice(ptr, ptr + size);
+        return fn(this.heap().subarray(ptr, ptr + size));
       } finally {
         this.free(ptr);
       }

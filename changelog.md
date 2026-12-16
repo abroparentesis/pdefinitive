@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-16 — H2, tramo 3: el anexo lleva solo lo que cambia (CA11)
+
+Adobe daba por no válida la firma de `firmado-anotado.pdf`, guardado por la app, aunque lo firmado estaba intacto.
+
+**Hecho.**
+- Causas, las dos en lo que escribe PDFium:
+  - Pega el anexo al último byte del fichero («%%EOF1 0 obj»).
+  - No distingue lo cambiado de lo leído: escribe el catálogo, el árbol de páginas, la fuente y el contenido de la página sin que cambien, y en la página redondea los números (841.89 pasa a 841.89001).
+- Motor: `src/engine/annex.ts` rehace el anexo con solo lo que tocaron los cambios (D-02), en una línea nueva y con su propia tabla. La página conserva todo lo suyo menos `/Annots`.
+- Un PDF con la tabla dañada conserva en el anexo todo lo que escribe PDFium. Si además tiene objetos comprimidos, no se guarda y se avisa: lo guardado no lo abrirían otros lectores.
+- `fixtures/firmado.pdf` termina en «%%EOF» con salto de línea, dentro del `ByteRange`.
+- `tools/verify-signature.mjs` comprueba también las líneas de los `%%EOF`, el final del `ByteRange` y los objetos de los anexos.
+- El test de CA9 leía a veces la copia antes de que se escribiera: ahora la espera.
+- `specs/002-anotar/tasks.md`: D-02 y el fixture firmado (T-16) recogen lo anterior.
+
+**Probado.**
+- `pnpm test:rapido`: 301 tests y 1 saltado. `cargo test --lib`: 31. Escritorio, build de release: 15 de 15.
+- `guardar.spec.ts`, tres veces en Chromium y Firefox: 51 OK y 9 saltados.
+- `firmado-anotado.pdf`: el anexo pasa de 8 objetos a 4 (página, resaltado, apariencia y `Popup`) y de 1.942 a 1.306 B. La firma verifica con el verificador y con OpenSSL.
+- Anexo (CA10): 1.307 B con el fixture y 1.021 B con el PDF de 1.000 páginas (antes, 2.226 y 10.555).
+- Los PDF del corpus que abren sin contraseña, guardados con el motor y leídos con pdf.js, sin problemas.
+
+**Abierto.**
+- Adobe, con los dos PDF nuevos de `.arnes\manual-h2\`: es lo que decide CA11.
+- `qpdf --check`: el test está escrito, pero se salta si no hay qpdf, y en este PC no está.
+- Un PDF con bytes delante de «%PDF-» no se puede guardar: falla con aviso y sin tocar el fichero. Ya pasaba antes.
+
 ## 2026-12-14 — H2, tramo 3: guardar
 
 **Hecho.**

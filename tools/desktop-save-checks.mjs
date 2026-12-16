@@ -52,6 +52,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ROOT, appProcesses, connect, launch, processTree, sleep, waitForExit } from './cdp.mjs';
 import { FIXTURE_PASSWORD, KNOWN_LINE, TEXT_LINES } from './generate-fixtures.mjs';
+import { checkAnnexes } from './verify-signature.mjs';
 import { killTree } from './with-timeout.mjs';
 
 const args = process.argv.slice(2);
@@ -302,6 +303,12 @@ async function checks() {
       await saveNow();
       const saved = readFileSync(a);
       assert(startsWith(saved, original), 'no empieza por el original');
+      // D-02: solo lo que cambió, y en su propia línea (texto.pdf termina en «%%EOF» sin salto).
+      assert(saved[original.length] === 0x0a, 'el anexo no empieza en una línea nueva');
+      const { objects, problems } = await checkAnnexes(saved, original.length);
+      assert(problems.length === 0, `anexo: ${problems.join('; ')}`);
+      const kinds = objects.map((o) => o.kind).sort();
+      assert(kinds.join() === 'Highlight,apariencia,página', `objetos del anexo: ${kinds}`);
       const text = saved.toString('latin1');
       for (const form of [
         'secreto-escritorio',

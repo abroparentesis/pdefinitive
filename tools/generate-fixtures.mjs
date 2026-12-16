@@ -857,7 +857,9 @@ async function signed() {
   page.node.addAnnot(field);
   pdf.catalog.set(PDFName.of('AcroForm'), context.obj({ Fields: [field], SigFlags: 3 }));
   setId(pdf, 'firmado.pdf');
-  const bytes = Buffer.from(await pdf.save({ useObjectStreams: false }));
+  // Termina en «%%EOF» con su salto de línea, dentro de lo firmado, como los firmadores habituales:
+  // pdf-lib no lo pone.
+  const bytes = Buffer.concat([await pdf.save({ useObjectStreams: false }), Buffer.from('\n')]);
 
   const text = bytes.toString('latin1');
   const hole = `<${'0'.repeat(SIGNATURE_SPACE * 2)}>`;

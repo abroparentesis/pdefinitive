@@ -1,0 +1,262 @@
+// El anexo de lo guardado (spec 002, D-02): solo lo que cambió, en su propia línea y con su tabla. Con el
+// motor de verdad, y leído por pdf.js, por el verificador (tools/verify-signature.mjs) y por qpdf.
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { init } from '@embedpdf/pdfium';
+import { PDFDocument, PDFName } from 'pdf-lib';
+import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { beforeAll, describe, expect, test, vi } from 'vitest';
+import { ANNOTATED, FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
+import { checkAnnexes, verifySignatures } from '../../tools/verify-signature.mjs';
+import { Core } from './core';
+import type { SaveChange } from './protocol';
+
+const ROOT = join(import.meta.dirname, '..', '..');
+const fixture = (name: string) => new Uint8Array(readFileSync(join(ROOT, 'fixtures', name)));
+const PDFJS_FONTS = join(ROOT, 'node_modules', 'pdfjs-dist', 'standard_fonts') + '/';
+const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
+/** qpdf, si está instalado (en el PATH o en la variable QPDF): no es una dependencia del proyecto. */
+const QPDF = process.env.QPDF ?? 'qpdf';
+const HAS_QPDF = spawnSync(QPDF, ['--version']).status === 0;
+
+const BLUE = { r: 92, g: 172, b: 255 };
+const highlight = (name: string, page = 0, contents?: string): SaveChange => ({
+  kind: 'create',
+  page,
+  annotation: {
+    subtype: 'Highlight',
+    name,
+    color: { r: 255, g: 212, b: 0 },
+    quads: [{ left: 72, bottom: 736, right: 300, top: 752 }],
+    contents,
+  },
+});
+const looseNote = (name: string, page = 0): SaveChange => ({
+  kind: 'create',
+  page,
+  annotation: {
+    subtype: 'Text',
+    name,
+    rect: { left: 400, bottom: 600, right: 420, top: 620 },
+    contents: 'Nota suelta',
+  },
+});
+
+let core: Core;
+beforeAll(async () => {
+  const wasm = createRequire(import.meta.url).resolve('@embedpdf/pdfium/pdfium.wasm');
+  core = new Core(await init({ wasmBinary: readFileSync(wasm).buffer as ArrayBuffer }));
+});
+
+function save(original: Uint8Array, changes: SaveChange[], password?: string): Uint8Array {
+  const { id } = core.open(original, password);
+  try {
+    return core.saveChanges(id, changes);
+  } finally {
+    core.close(id);
+  }
+}
+
+/** Anotaciones de una página con pdf.js, y sus avisos: si tiene que reconstruir la tabla o se encuentra
+ *  algo mal escrito, lo dice ahí y sigue. */
+async function readWithPdfjs(bytes: Uint8Array, pageNumber = 1, password?: string) {
+  const warnings: string[] = [];
+  const spies = (['log', 'warn'] as const).map((method) =>
+    vi.spyOn(console, method).mockImplementation((...args) => void warnings.push(args.join(' '))),
+  );
+  const task = getDocument({
+    data: bytes.slice(),
+    password,
+    standardFontDataUrl: PDFJS_FONTS,
+    stopAtErrors: true,
+    verbosity: 1,
+  });
+  try {
+    const page = await (await task.promise).getPage(pageNumber);
+    const text = (await page.getTextContent()).items.map((i) => ('str' in i ? i.str : '')).join(' ');
+    return { subtypes: (await page.getAnnotations()).map((a) => a.subtype), text, warnings };
+  } finally {
+    await task.destroy();
+    spies.forEach((spy) => spy.mockRestore());
+  }
+}
+
+/** Tipo de cada objeto del anexo, comprobado que todos están permitidos. */
+async function annexKinds(saved: Uint8Array, original: Uint8Array) {
+  expect(latin1(saved.subarray(0, original.length)) === latin1(original), 'el original, intacto').toBe(true);
+  const { objects, problems } = await checkAnnexes(saved, original.length);
+  expect(problems).toEqual([]);
+  return objects.map((o) => o.kind);
+}
+
+describe('the annex of a save (spec 002, D-02)', () => {
+  test('texto.pdf ends in «%%EOF» without a line break: the annex starts with one, and no original byte changes', async () => {
+    const original = fixture('texto.pdf');
+    expect(latin1(original.slice(-6))).toBe('\n%%EOF');
+    const first = save(original, [highlight('uno')]);
+    expect(Buffer.from(first.subarray(0, original.length)).equals(Buffer.from(original))).toBe(true);
+    expect(latin1(first.slice(original.length - 5, original.length + 10))).toMatch(/^%%EOF\n\d+ 0 obj/);
+    // Lo guardado sí termina en salto: el siguiente anexo no añade otro.
+    const second = save(first, [looseNote('dos')]);
+    expect(latin1(second.slice(first.length - 6, first.length + 9))).toMatch(/^%%EOF\n\d+ 0 obj/);
+    expect(latin1(second).match(/%%EOF/g)).toHaveLength(3);
+    expect(latin1(second).match(/^%%EOF$/gm)).toHaveLength(3);
+
+    const { subtypes, warnings } = await readWithPdfjs(second);
+    expect(subtypes).toEqual(['Highlight', 'Text', 'Popup']);
+    expect(warnings).toEqual([]);
+  });
+
+  test.skipIf(!HAS_QPDF)('qpdf --check reads what is saved without errors or warnings', async () => {
+    const packed = await (await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false })).save();
+    const dir = mkdtempSync(join(tmpdir(), 'pdefinitive-qpdf-'));
+    try {
+      for (const original of [fixture('texto.pdf'), fixture('firmado.pdf'), packed]) {
+        const file = join(dir, 'guardado.pdf');
+        writeFileSync(file, save(save(original, [highlight('uno', 0, 'Con nota')]), [looseNote('dos')]));
+        const { status, stdout, stderr } = spawnSync(QPDF, ['--check', file], { encoding: 'utf8' });
+        expect(status, `${stdout}${stderr}`).toBe(0); // 2, errores; 3, avisos
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test.each(['texto.pdf', 'firmado.pdf'])(
+    '%s: the annex holds only the new annotations, their appearances and Popups, and the page whose /Annots changes',
+    async (name) => {
+      const original = fixture(name);
+      const one = save(original, [highlight('uno')]);
+      expect((await annexKinds(one, original)).sort()).toEqual(['Highlight', 'apariencia', 'página']);
+      const all = save(original, [highlight('uno', 0, 'Con nota'), looseNote('dos')]);
+      expect((await annexKinds(all, original)).sort()).toEqual(
+        ['Highlight', 'Popup', 'Popup', 'Text', 'apariencia', 'apariencia', 'página'].sort(),
+      );
+      const annex = latin1(all.subarray(original.length));
+      for (const key of ['/Catalog', '/AcroForm', '/Pages', '/Font/', '/Type/Font', '/Sig', '/Widget'])
+        expect(annex, key).not.toContain(key);
+      // La página, con sus números: PDFium los redondea a float (841.89001).
+      expect(annex).toContain('/MediaBox [ 0 0 595.28 841.89 ]');
+    },
+  );
+
+  test('firmado.pdf: the signature is valid after two saves, the second one editing the first', async () => {
+    const original = fixture('firmado.pdf');
+    const first = save(original, [highlight('uno', 0, 'Con nota')]);
+    const second = save(first, [
+      { kind: 'edit', page: 0, key: 'nm:uno', edit: { color: BLUE, contents: 'Otra nota' } },
+      looseNote('dos'),
+    ]);
+    const certificate = readFileSync(join(ROOT, 'fixtures', 'firma-prueba.crt.pem'));
+    for (const saved of [first, second]) {
+      const [signature, ...more] = await verifySignatures(saved, { certificate });
+      expect(more).toEqual([]);
+      expect(signature.problems).toEqual([]);
+      expect(signature.signedRevisionLength).toBe(original.length);
+    }
+    const { subtypes, warnings } = await readWithPdfjs(second);
+    expect(subtypes.sort()).toEqual(['Highlight', 'Popup', 'Popup', 'Text', 'Widget']);
+    expect(warnings).toEqual([]);
+  });
+
+  test('anotado.pdf: a new color writes the mark and its appearance, not the page; a new text in a note, only the note; a deletion, only the page', async () => {
+    const original = fixture('anotado.pdf');
+    const mark = `nm:${ANNOTATED.names.highlight}`;
+    const recolored = save(original, [{ kind: 'edit', page: 0, key: mark, edit: { color: BLUE } }]);
+    expect((await annexKinds(recolored, original)).sort()).toEqual(['Highlight', 'apariencia']);
+    const { id } = core.open(original);
+    const note = core.annotations(id, 1).find((a) => a.subtype === 'Text')!.key!;
+    core.close(id);
+    const edited = save(original, [{ kind: 'edit', page: 1, key: note, edit: { contents: 'Otro texto' } }]);
+    expect(await annexKinds(edited, original)).toEqual(['Text']);
+    const deleted = save(original, [{ kind: 'delete', page: 1, key: note }]);
+    expect(await annexKinds(deleted, original)).toEqual(['página']);
+    expect((await readWithPdfjs(deleted, 2)).subtypes).toEqual([]);
+    for (const saved of [recolored, edited, deleted])
+      expect((await readWithPdfjs(saved, 1)).warnings).toEqual([]);
+  });
+
+  test('a PDF with object streams and its table in a stream: a well-formed table, nothing but the changes, twice', async () => {
+    const pdf = await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false });
+    const original = await pdf.save({ useObjectStreams: true });
+    expect(latin1(original)).not.toMatch(/\d+ 0 obj\s*<<\s*\/Type \/Page\b/); // las páginas, comprimidas
+    const first = save(original, [highlight('uno', 1)]);
+    const second = save(first, [looseNote('dos', 1)]);
+    const annex = latin1(first.subarray(original.length));
+    expect(annex).toMatch(
+      /\d+ 0 obj\n<<\/Type \/XRef [^\n]*>>\nstream\n[\s\S]*\nendstream\nendobj\nstartxref/,
+    );
+    expect(annex).toContain('/MediaBox[ 0 0 595.28 841.89]');
+    const kinds = ['Highlight', 'apariencia', 'página', 'tabla xref'];
+    expect((await annexKinds(first, original)).sort()).toEqual(kinds);
+    await annexKinds(second, original);
+    const { subtypes, text, warnings } = await readWithPdfjs(second, 2);
+    expect(subtypes).toEqual(['Highlight', 'Text', 'Popup']);
+    expect(text).toContain('Búsqueda en la página dos.');
+    expect(warnings).toEqual([]);
+  });
+
+  test('a page whose /Annots is an object of its own: that list is written, not the page', async () => {
+    const pdf = await PDFDocument.load(fixture('anotado.pdf'), { updateMetadata: false });
+    const { node } = pdf.getPage(0);
+    node.set(PDFName.of('Annots'), pdf.context.register(node.Annots()!));
+    for (const useObjectStreams of [false, true]) {
+      const original = await pdf.save({ useObjectStreams });
+      const saved = save(original, [highlight('uno')]);
+      const numbers = latin1(saved.subarray(original.length)).match(/\d+ 0 obj/g);
+      expect(numbers).toHaveLength(useObjectStreams ? 4 : 3); // la marca, su apariencia, la lista (y la tabla)
+      expect(latin1(saved.subarray(original.length))).not.toMatch(/\/Type ?\/Page\b/);
+      if (!useObjectStreams)
+        expect((await annexKinds(saved, original)).sort()).toEqual([
+          'Highlight',
+          'apariencia',
+          'lista /Annots',
+        ]);
+      const { subtypes, warnings } = await readWithPdfjs(saved);
+      expect(subtypes).toEqual(['Highlight', 'Underline', 'StrikeOut', 'FreeText', 'Link', 'Highlight']);
+      expect(warnings).toEqual([]);
+    }
+  });
+
+  test('contrasena.pdf, also with its /Encrypt inside the trailer: encrypted, readable with the password, only the changes', async () => {
+    const plain = fixture('contrasena.pdf');
+    const encrypt = /8 0 obj\s*(<<[\s\S]*?>>)\s*endobj/.exec(latin1(plain))![1];
+    const inline = new Uint8Array(
+      Buffer.from(latin1(plain).replace('/Encrypt 8 0 R', `/Encrypt ${encrypt}`), 'latin1'),
+    );
+    expect(inline.length).toBeGreaterThan(plain.length);
+    for (const original of [plain, inline]) {
+      const saved = save(original, [highlight('cifrada', 0, 'Nota cifrada')], FIXTURE_PASSWORD);
+      const annex = latin1(saved.subarray(original.length));
+      expect(annex).not.toContain('cifrada');
+      expect(annex.match(/\d+ 0 obj/g)).toHaveLength(original === plain ? 4 : 5); // y su /Encrypt nuevo
+      const { subtypes, text, warnings } = await readWithPdfjs(saved, 1, FIXTURE_PASSWORD);
+      expect(subtypes).toEqual(['Highlight', 'Popup']);
+      expect(text).toContain('protegido');
+      expect(warnings).toEqual([]);
+    }
+  });
+
+  test('a file whose table is damaged keeps everything PDFium wrote, and opens with the annotation', async () => {
+    const original = new Uint8Array(
+      Buffer.from(latin1(fixture('texto.pdf')).replace(/startxref\s+\d+/, 'startxref\n99'), 'latin1'),
+    );
+    const saved = save(original, [highlight('uno')]);
+    expect(latin1(saved.slice(original.length - 5, original.length + 10))).toMatch(/^%%EOF\n\d+ 0 obj/);
+    const { subtypes, text, warnings } = await readWithPdfjs(saved);
+    expect(subtypes).toEqual(['Highlight']);
+    expect(text).toContain('Texto de prueba');
+    expect(warnings).toEqual([]);
+  });
+
+  test('a file whose table is damaged, with compressed objects, is not saved: other readers could not open it', async () => {
+    const packed = await (await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false })).save();
+    const original = new Uint8Array(
+      Buffer.from(latin1(packed).replace(/startxref\s+\d+/, 'startxref\n99'), 'latin1'),
+    );
+    expect(() => save(original, [highlight('uno')])).toThrow(expect.objectContaining({ code: 'not_a_pdf' }));
+  });
+});
