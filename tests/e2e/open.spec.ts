@@ -61,8 +61,12 @@ test.describe('1,000-page PDF from the corpus', () => {
     // El recorrido entero, de la primera a la 1.005, en Chromium. En Firefox y WebKit, las primeras
     // 200: montan y desmontan páginas cientos de veces, que es lo que ejerce la virtualización, y el
     // WebKit de Playwright en Windows, que pinta por software, tardaba casi 4 min en el entero (CA20).
+    // Cada fotograma avanza casi una página, y al final se comprueba que todas han pasado por el DOM.
     const last = browserName === 'chromium' ? 1005 : 200;
     test.setTimeout(300_000);
+    // Ventana estrecha: se montan las mismas páginas, y los navegadores de Playwright, que pintan por
+    // software, tardan la mitad en cada una.
+    await page.setViewportSize({ width: 640, height: 720 });
     await page.goto('/');
     await openPdf(page, THOUSAND_PAGES);
     await waitPainted(page, 1);
@@ -92,9 +96,10 @@ test.describe('1,000-page PDF from the corpus', () => {
         const p = document.querySelector<HTMLElement>(`[data-page="${last}"]`);
         return !!p && p.offsetTop < viewer.scrollTop + viewer.clientHeight;
       };
+      const pageHeight = document.querySelector<HTMLElement>('[data-page]')!.offsetHeight;
       let n = 0;
       while (!shown() && viewer.scrollTop + viewer.clientHeight < viewer.scrollHeight - 1) {
-        viewer.scrollTop += viewer.clientHeight * 0.9;
+        viewer.scrollTop += pageHeight * 0.95;
         await frame();
         n++;
       }

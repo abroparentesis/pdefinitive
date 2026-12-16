@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-12-17 — H2, tramo 3: memoria en reposo, suite más corta y qpdf en la CI
+
+**Hecho.**
+- Memoria (RNF-03), dos cosas distintas:
+  - La subida en reposo de la pasada del 2026-12-15 (220 → 248 MB) no venía de la app: en ese segundo se desconectó la base con el monitor externo, y la ventana pasó a la pantalla del portátil. No se repite en ninguna medida.
+  - Al medir salió un fallo propio, también en la build del tramo 2: `spare.ts` dejaba al recolector los búferes de página que sobraban, y en reposo puede no pasar. Ahora los suelta en el acto.
+- Suite:
+  - El build web se sirve en `127.0.0.1`. Con `localhost`, Firefox perdía 2 s al cargar la página en cada test.
+  - Los tests leen los píxeles de la pantalla en base64, y los recorridos largos de CA2 (H0) y CA5 (H1) avanzan más deprisa por las mismas páginas.
+  - Fuera los recorridos de los tramos 1 y 2 de H1, que repetían lo que ya comprueban `h1.spec.ts` y los tests de cada criterio.
+- CI: la suite rápida tiene su propio trabajo en Ubuntu, que instala qpdf. Allí `qpdf --check` no se salta: si falta qpdf, falla.
+- Anexo (D-02): si lo escrito apunta a un objeto nuevo que no está entre los que tocaron los cambios, da error y no se guarda. Antes se quedaba fuera sin avisar; no se conoce ningún caso real.
+- `specs/002-anotar/tasks.md` (D-02) explica cómo se escribe, se enlaza y se cifra el anexo. `specs/001-lectura/tasks.md` recoge los búferes y el recorte de la suite.
+
+**Probado.**
+- `pnpm test:rapido`: 303 tests y 1 saltado (qpdf, en local). `cargo test --lib`: 31. Escritorio, build de release: 16 de 16, y guardar, 15 de 15.
+- Memoria en pc, GPU integrada. Antes: 4 de 6 medidas por encima del +5 % (2 de 3 con cada build). Después: 7 de 7 por debajo, entre −1,4 % y +4,1 %.
+- Playwright entero, en Chromium y Firefox: 142 OK y 10 saltados, en 2,7 min (antes, 4,1). Los de tiempo: 14 OK y 4 saltados, en 36 s (antes, 47).
+- Los cinco specs tocados, tres veces: 192 OK y 12 saltados.
+- Guardar un resaltado en los 36 PDF de `fixtures` y `corpus`: los 32 que se podían guardar siguen guardándose. De los otros 4, dos piden una contraseña que no se tiene y dos no son PDF legibles.
+
+**Abierto.**
+- `pnpm test` y `pnpm test:memoria` completos: los lanza el mantenedor.
+- El trabajo nuevo de la CI no se ha ejecutado: hace falta subir los commits.
+- Memoria: en reposo queda una variación de unos 9 MB del motor web que la app no controla. El peor caso medido fue +4,1 %, con un límite de +5 %.
+
 ## 2026-12-16 — H2, tramo 3: el anexo lleva solo lo que cambia (CA11)
 
 Adobe daba por no válida la firma de `firmado-anotado.pdf`, guardado por la app, aunque lo firmado estaba intacto.
@@ -23,8 +49,8 @@ Adobe daba por no válida la firma de `firmado-anotado.pdf`, guardado por la app
 - Los PDF del corpus que abren sin contraseña, guardados con el motor y leídos con pdf.js, sin problemas.
 
 **Abierto.**
-- Adobe, con los dos PDF nuevos de `.arnes\manual-h2\`: es lo que decide CA11.
-- `qpdf --check`: el test está escrito, pero se salta si no hay qpdf, y en este PC no está.
+- Adobe, con `firmado-anotado.pdf`: comprobado después por el mantenedor, sin errores de formato.
+- `qpdf --check`: el test está escrito, pero se salta si no hay qpdf, y en este PC no está. Comprobado después una vez con qpdf en WebAssembly, sin errores ni avisos.
 - Un PDF con bytes delante de «%PDF-» no se puede guardar: falla con aviso y sin tocar el fichero. Ya pasaba antes.
 
 ## 2026-12-14 — H2, tramo 3: guardar

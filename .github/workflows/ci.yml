@@ -35,14 +35,36 @@ jobs:
       - id: version
         run: echo "version=$(jq -r '.devDependencies["@playwright/test"]' package.json)" >> "$GITHUB_OUTPUT"
 
+  # La suite rápida va fuera del contenedor de Playwright: allí se corre con el usuario 1001, sin
+  # permiso para instalar, y aquí hace falta qpdf (Apache-2.0), un lector más para lo que guarda la app
+  # (annex.test.ts). Solo es una herramienta de pruebas: no se distribuye. Con CI=true, que pone GitHub,
+  # su test no se salta nunca: si falta qpdf, falla.
+  rapida:
+    name: Suite rápida (Ubuntu)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: qpdf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf
+          qpdf --version
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test:rapido
+
   web:
-    name: Suite rápida y Playwright (Ubuntu)
+    name: Playwright (Ubuntu)
     needs: playwright-version
     runs-on: ubuntu-24.04
     # Imagen oficial de Playwright de esa versión: trae los navegadores y sus dependencias de sistema,
     # y no hay que instalarlos en cada ejecución. Con el usuario del runner (1001), como pide su
     # documentación (Firefox no arranca como root con otro HOME), y con --init: un PID 1 que recoge
-    # los procesos huérfanos. Sin él, los que mata with-timeout se quedan zombis y su test falla.
+    # los procesos huérfanos.
     container:
       image: mcr.microsoft.com/playwright:v${{ needs.playwright-version.outputs.version }}-noble
       options: --user 1001 --init
@@ -54,7 +76,6 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - run: pnpm test:rapido
       - run: pnpm build
       # Como en la suite (tools/suite.mjs): todo menos las medidas de tiempo, en paralelo; después las
       # medidas (@tiempo), con un solo worker, aunque la primera pasada falle.

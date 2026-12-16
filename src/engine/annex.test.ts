@@ -11,6 +11,7 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { beforeAll, describe, expect, test, vi } from 'vitest';
 import { ANNOTATED, FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
 import { checkAnnexes, verifySignatures } from '../../tools/verify-signature.mjs';
+import { buildAnnex } from './annex';
 import { Core } from './core';
 import type { SaveChange } from './protocol';
 
@@ -18,7 +19,8 @@ const ROOT = join(import.meta.dirname, '..', '..');
 const fixture = (name: string) => new Uint8Array(readFileSync(join(ROOT, 'fixtures', name)));
 const PDFJS_FONTS = join(ROOT, 'node_modules', 'pdfjs-dist', 'standard_fonts') + '/';
 const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
-/** qpdf, si está instalado (en el PATH o en la variable QPDF): no es una dependencia del proyecto. */
+/** qpdf, en el PATH o en la variable QPDF: herramienta de pruebas, no es una dependencia del proyecto.
+ *  Sin él, en local su test se salta; en la CI, que lo instala (ci.yml), falla. */
 const QPDF = process.env.QPDF ?? 'qpdf';
 const HAS_QPDF = spawnSync(QPDF, ['--version']).status === 0;
 
@@ -84,6 +86,28 @@ async function readWithPdfjs(bytes: Uint8Array, pageNumber = 1, password?: strin
   }
 }
 
+/** El anexo de la app con su tabla en un flujo, con la tabla como la escribe PDFium: `/W [0 4 1]`. */
+function withPdfiumTable(saved: Uint8Array): Uint8Array {
+  const text = latin1(saved);
+  const at = Number(/startxref\s+(\d+)\s+%%EOF\s*$/.exec(text)![1]);
+  const data = text.indexOf('stream\n', at) + 'stream\n'.length;
+  const rows = Buffer.from(saved.subarray(data, text.indexOf('\nendstream', data)));
+  const table = Buffer.concat(
+    Array.from({ length: rows.length / 7 }, (_, k) =>
+      Buffer.concat([rows.subarray(k * 7 + 1, k * 7 + 5), Buffer.alloc(1)]),
+    ),
+  );
+  const dict = text.slice(at, data).replace('/W [1 4 2]', '/W[0 4 1]');
+  return new Uint8Array(
+    Buffer.concat([
+      saved.subarray(0, at),
+      Buffer.from(dict, 'latin1'),
+      table,
+      Buffer.from(`\nendstream\nstartxref\n${at}\n%%EOF\n`),
+    ]),
+  );
+}
+
 /** Tipo de cada objeto del anexo, comprobado que todos están permitidos. */
 async function annexKinds(saved: Uint8Array, original: Uint8Array) {
   expect(latin1(saved.subarray(0, original.length)) === latin1(original), 'el original, intacto').toBe(true);
@@ -110,20 +134,24 @@ describe('the annex of a save (spec 002, D-02)', () => {
     expect(warnings).toEqual([]);
   });
 
-  test.skipIf(!HAS_QPDF)('qpdf --check reads what is saved without errors or warnings', async () => {
-    const packed = await (await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false })).save();
-    const dir = mkdtempSync(join(tmpdir(), 'pdefinitive-qpdf-'));
-    try {
-      for (const original of [fixture('texto.pdf'), fixture('firmado.pdf'), packed]) {
-        const file = join(dir, 'guardado.pdf');
-        writeFileSync(file, save(save(original, [highlight('uno', 0, 'Con nota')]), [looseNote('dos')]));
-        const { status, stdout, stderr } = spawnSync(QPDF, ['--check', file], { encoding: 'utf8' });
-        expect(status, `${stdout}${stderr}`).toBe(0); // 2, errores; 3, avisos
+  test.skipIf(!HAS_QPDF && !process.env.CI)(
+    'qpdf --check reads what is saved without errors or warnings',
+    async () => {
+      expect(HAS_QPDF, 'qpdf no está instalado: en la CI no se salta').toBe(true);
+      const packed = await (await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false })).save();
+      const dir = mkdtempSync(join(tmpdir(), 'pdefinitive-qpdf-'));
+      try {
+        for (const original of [fixture('texto.pdf'), fixture('firmado.pdf'), packed]) {
+          const file = join(dir, 'guardado.pdf');
+          writeFileSync(file, save(save(original, [highlight('uno', 0, 'Con nota')]), [looseNote('dos')]));
+          const { status, stdout, stderr } = spawnSync(QPDF, ['--check', file], { encoding: 'utf8' });
+          expect(status, `${stdout}${stderr}`).toBe(0); // 2, errores; 3, avisos
+        }
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
       }
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
   test.each(['texto.pdf', 'firmado.pdf'])(
     '%s: the annex holds only the new annotations, their appearances and Popups, and the page whose /Annots changes',
@@ -239,6 +267,28 @@ describe('the annex of a save (spec 002, D-02)', () => {
       expect(warnings).toEqual([]);
     }
   });
+
+  test.each([false, true])(
+    'a new object that something written points to and is not among the changes: an error, not a file without it (table in a stream: %s)',
+    async (useObjectStreams) => {
+      const pdf = await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false });
+      const original = await pdf.save({ useObjectStreams });
+      const saved = save(original, [highlight('uno', 0, 'Con nota')]);
+      const { objects } = await checkAnnexes(saved, original.length);
+      const numbers = (...kinds: string[]) =>
+        new Set(objects.filter((o) => kinds.includes(o.kind!)).map((o) => o.number));
+      // Lo guardado hace de salida de PDFium: con la tabla en un flujo, con su formato (/W [0 4 1]).
+      const raw = useObjectStreams ? withPdfiumTable(saved) : saved;
+      const change = { pages: numbers('página'), sameAppearance: new Set<number>() };
+      expect(() =>
+        buildAnnex(raw, original, { ...change, annotations: numbers('Highlight', 'Popup') }),
+      ).not.toThrow();
+      // La marca apunta a su Popup, que aquí no se da por tocado.
+      expect(() => buildAnnex(raw, original, { ...change, annotations: numbers('Highlight') })).toThrow(
+        expect.objectContaining({ code: 'operation' }),
+      );
+    },
+  );
 
   test('a file whose table is damaged keeps everything PDFium wrote, and opens with the annotation', async () => {
     const original = new Uint8Array(

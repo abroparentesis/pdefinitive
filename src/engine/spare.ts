@@ -34,7 +34,7 @@ export class SpareBuffers {
     return i >= 0 ? this.buffers.splice(i, 1)[0] : new ArrayBuffer(bytes);
   }
 
-  /** Guarda un búfer devuelto; si no cabe, se van los más antiguos (al recolector). */
+  /** Guarda un búfer devuelto; si no cabe, suelta los más antiguos. */
   give(buffer: ArrayBuffer): void {
     if (buffer.byteLength === 0) return; // separado: no sirve
     if (this.resting) return release(buffer);
@@ -48,9 +48,17 @@ export class SpareBuffers {
     if (resting) this.buffers.splice(0).forEach(release);
   }
 
+  /**
+   * Suelta los que no caben. Ya, no al recolector: al parar la vista puede no pasar ninguno en todo el
+   * reposo, y una página de más se quedaba ocupando memoria (RNF-03, medido el 2026-12-16).
+   */
   private trim(): void {
     let total = this.bytes;
-    while (total > this.limit && this.buffers.length > 0) total -= this.buffers.shift()!.byteLength;
+    while (total > this.limit && this.buffers.length > 0) {
+      const oldest = this.buffers.shift()!;
+      total -= oldest.byteLength;
+      release(oldest);
+    }
   }
 }
 

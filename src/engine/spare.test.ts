@@ -20,7 +20,7 @@ describe('spare pixel buffers (ADR-007), limited by bytes', () => {
     expect(spare.bytes).toBe(0);
   });
 
-  test('keeps at most two pages at the current scale; the oldest goes to the collector', () => {
+  test('keeps at most two pages at the current scale; the oldest is freed at once', () => {
     const spare = new SpareBuffers();
     spare.take(PAGE, true);
     const [a, b, c] = [new ArrayBuffer(PAGE), new ArrayBuffer(PAGE), new ArrayBuffer(PAGE)];
@@ -28,6 +28,8 @@ describe('spare pixel buffers (ADR-007), limited by bytes', () => {
     spare.give(b);
     spare.give(c);
     expect(spare.bytes).toBe(2 * PAGE);
+    // Separado, no al recolector: si la vista se para aquí, en reposo no pasa ninguno (RNF-03).
+    expect([a, b, c].map((buffer) => buffer.byteLength)).toEqual([0, PAGE, PAGE]);
     const reused = [spare.take(PAGE, true), spare.take(PAGE, true)];
     expect(reused).toContain(b);
     expect(reused).toContain(c);
@@ -55,13 +57,15 @@ describe('spare pixel buffers (ADR-007), limited by bytes', () => {
   test('a smaller scale lowers the limit and drops what no longer fits', () => {
     const spare = new SpareBuffers();
     spare.take(PAGE, true);
-    spare.give(new ArrayBuffer(PAGE));
-    spare.give(new ArrayBuffer(PAGE));
+    const kept = [new ArrayBuffer(PAGE), new ArrayBuffer(PAGE)];
+    kept.forEach((b) => spare.give(b));
     const small = PAGE / 4;
     spare.take(small, true);
     expect(spare.bytes).toBe(0);
-    spare.give(new ArrayBuffer(PAGE)); // llegó tarde, a la escala anterior: no cabe
+    const late = new ArrayBuffer(PAGE); // llega a la escala anterior: no cabe
+    spare.give(late);
     expect(spare.bytes).toBe(0);
+    expect([...kept, late].map((b) => b.byteLength)).toEqual([0, 0, 0]);
   });
 
   test('detached buffers are not kept', () => {

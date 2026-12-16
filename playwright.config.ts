@@ -30,13 +30,13 @@ export default defineConfig({
       : []),
   ],
   use: {
-    baseURL: 'http://localhost:4173',
+    baseURL: 'http://127.0.0.1:4173', // la dirección de `preview` en vite.config.ts
     locale: 'es-ES',
     trace: 'retain-on-failure',
   },
   webServer: {
     command: 'pnpm preview',
-    url: 'http://localhost:4173',
+    url: 'http://127.0.0.1:4173',
     reuseExistingServer: !process.env.CI,
     timeout: 60_000,
   },

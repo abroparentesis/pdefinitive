@@ -231,6 +231,20 @@ function readObject(saved: Uint8Array, num: number, { start }: Span): { value: V
   return { value, stream: readWord(saved, skipSpace(saved, value.end)).text === 'stream' };
 }
 
+/** `/Size` de la tabla del original que está en `at`: los objetos nuevos se numeran desde ahí. */
+function sizeOfTable(original: Uint8Array, at: number): number {
+  const first = readWord(original, skipSpace(original, at));
+  let dict: number; // dónde va su diccionario
+  if (first.text === 'xref') {
+    const trailer = original.indexOf(code('t'), first.end); // en la tabla solo hay números, «n» y «f»
+    dict = trailer < 0 ? first.end : readWord(original, trailer).end;
+  } else {
+    const generation = readWord(original, skipSpace(original, first.end));
+    dict = readWord(original, skipSpace(original, generation.end)).end;
+  }
+  return integerOf(entryOf(readValue(original, dict), 'Size'), '/Size en la tabla del original');
+}
+
 // --- La página, de sus bytes originales ---
 
 /** Sitios del fichero donde empieza el valor del objeto `num`, del último al primero: en un fichero con
@@ -327,14 +341,20 @@ const wrapped = (num: number, body: Chunks): Chunks => [
   ascii('\nendobj\n'),
 ];
 
-/** Los objetos que cambiaron, por número, con los bytes que se escriben. */
+/** Los objetos que cambiaron, por número, con los bytes que se escriben. Si apuntan a uno nuevo que no
+ *  está entre ellos, da error: lo que no se conoce no se deja fuera sin avisar. */
 function changedObjects(
   saved: Uint8Array,
   original: Uint8Array,
   annex: PdfiumAnnex,
+  prev: number,
   change: AnnexChange,
 ): Map<number, Chunks> {
   const out = new Map<number, Chunks>();
+  const pointed = new Set<number>();
+  const note = (value: Value) => {
+    for (const num of refsIn(value)) pointed.add(num);
+  };
   const read = (num: number) => {
     const span = annex.objects.get(num);
     if (!span) throw damaged(`PDFium no escribió el objeto ${num}`);
@@ -354,6 +374,7 @@ function changedObjects(
   for (const num of change.annotations) {
     const { value } = read(num);
     out.set(num, wrapped(num, withShortReals(saved, value)));
+    note(value);
     const appearance = entryOf(value, 'AP');
     if (appearance && !change.sameAppearance.has(num))
       for (const inner of refsIn(appearance)) addAppearance(inner);
@@ -361,12 +382,14 @@ function changedObjects(
   for (const num of change.pages) {
     const { value: page } = read(num);
     if (page.type !== 'dict') throw damaged(`el objeto ${num} no es una página`);
+    note(page);
     const annots = entryOf(page, 'Annots');
     if (annots?.type === 'ref') {
       // La lista tiene su propio objeto, y ya lo tenía (PDFium solo las crea dentro de la página): cambia
       // ella y no la página.
       const list = read(annots.num);
       out.set(annots.num, wrapped(annots.num, withShortReals(saved, list.value)));
+      note(list.value);
       continue;
     }
     const source = originalPage(original, num, page);
@@ -387,6 +410,10 @@ function changedObjects(
       ]),
     );
   }
+  const firstNew = sizeOfTable(original, prev);
+  for (const num of pointed)
+    if (num >= firstNew && annex.objects.has(num) && !out.has(num))
+      throw damaged(`el objeto nuevo ${num} no es de los que tocaron los cambios`);
   // El diccionario del cifrado, si en el original iba dentro del trailer y PDFium le da un objeto.
   const encrypt = entryOf(annex.trailer, 'Encrypt');
   if (encrypt?.type === 'ref' && annex.objects.has(encrypt.num)) {
@@ -438,13 +465,14 @@ export function buildAnnex(
     if (saved[i] !== original[i])
       throw new EngineError('operation', 'Lo guardado no empieza por el fichero tal como estaba.');
   const annex = readPdfiumAnnex(saved, original.length);
-  const prev = entryOf(annex.trailer, 'Prev');
-  const whole = change === null || prev === undefined;
+  const prevEntry = entryOf(annex.trailer, 'Prev');
+  const prev = prevEntry ? integerOf(prevEntry, '/Prev') : null;
+  const whole = change === null || prev === null;
   if (whole && [...annex.offsets.values()].includes(0))
     throw new EngineError('not_a_pdf', 'El fichero está dañado: lo guardado no lo abrirían otros lectores.');
   const objects = whole
     ? new Map([...annex.objects].map(([num, s]): [number, Chunks] => [num, [saved.subarray(s.start, s.end)]]))
-    : changedObjects(saved, original, annex, change);
+    : changedObjects(saved, original, annex, prev, change);
 
   const last = original.at(-1);
   const out: Chunks = last === 10 || last === 13 ? [] : [ascii('\n')];
@@ -460,7 +488,7 @@ export function buildAnnex(
     .filter(([name]) => !OWN_KEYS.has(name))
     .flatMap(([, { key, value }]) => [saved.subarray(key, value.end), ascii(' ')]);
   const size = integerOf(entryOf(annex.trailer, 'Size'), '/Size');
-  const common = `/Size ${size}${prev ? ` /Prev ${integerOf(prev, '/Prev')}` : ''}`;
+  const common = `/Size ${size}${prev === null ? '' : ` /Prev ${prev}`}`;
   if (annex.xrefObject === null) {
     const numbers = [0, ...[...offsets.keys()].filter((num) => num > 0).sort((a, b) => a - b)];
     const line = (num: number) =>

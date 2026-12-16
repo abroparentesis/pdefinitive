@@ -51,17 +51,23 @@ export async function selectRun(page: Page, line: Locator): Promise<void> {
   await expect(markBar(page)).toBeVisible();
 }
 
-/** Píxeles de una zona de la pantalla, tal como se ven. */
+/** Píxeles de una zona de la pantalla, tal como se ven. Van en base64: como lista de números, cada
+ *  comprobación tardaba hasta 1,3 s, casi todo en pasarlos entre el navegador y Node (CA20). */
 export async function screenPixels(page: Page, box: Box): Promise<Uint8ClampedArray> {
   const png = await page.screenshot({ clip: box, scale: 'css' });
-  const data = await page.evaluate(async (bytes) => {
-    const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)], { type: 'image/png' }));
+  const data = await page.evaluate(async (base64) => {
+    const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
+    const bitmap = await createImageBitmap(new Blob([bytes], { type: 'image/png' }));
     const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
     const ctx = canvas.getContext('2d')!;
     ctx.drawImage(bitmap, 0, 0);
-    return Array.from(ctx.getImageData(0, 0, bitmap.width, bitmap.height).data);
-  }, Array.from(png));
-  return new Uint8ClampedArray(data);
+    const pixels = ctx.getImageData(0, 0, bitmap.width, bitmap.height).data;
+    let text = '';
+    for (let i = 0; i < pixels.length; i += 8192)
+      text += String.fromCharCode(...pixels.subarray(i, i + 8192));
+    return btoa(text);
+  }, png.toString('base64'));
+  return new Uint8ClampedArray(Buffer.from(data, 'base64'));
 }
 
 /** Cuántos píxeles de la zona tienen ese color (± `tol` en cada canal) y qué parte son del total. */

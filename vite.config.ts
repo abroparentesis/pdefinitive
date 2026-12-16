@@ -35,7 +35,9 @@ export default defineConfig({
     host: 'localhost',
     watch: { ignored: ['**/src-tauri/**', '**/corpus/**', '**/.arnes/**'] },
   },
-  preview: { port: 4173, strictPort: true, host: 'localhost' },
+  // 127.0.0.1 y no localhost, que aquí es solo ::1: Firefox prueba antes la otra dirección, y Windows
+  // tarda 2 s en rechazarla. Lo pagaba cada test de Playwright en Firefox (playwright.config.ts).
+  preview: { port: 4173, strictPort: true, host: '127.0.0.1' },
   // El .wasm se resuelve con `?url` desde el Worker; el paquete no debe preempaquetarse.
   optimizeDeps: { exclude: ['@embedpdf/pdfium'] },
   worker: { format: 'es' },

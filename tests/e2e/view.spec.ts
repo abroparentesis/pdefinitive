@@ -306,12 +306,12 @@ test('CA5/T-20: at 400 %, no canvas over 4,096 px a side or 16.7 MP, never more 
         result.maxArea = Math.max(result.maxArea, c.width * c.height);
       }
     };
-    // Al ritmo de un desplazamiento normal, con paradas para que se pidan teselas.
+    // Al ritmo de un desplazamiento normal, con una parada cada dos páginas para que se pidan teselas.
     for (let step = 0; ; step++) {
       v.scrollTop += v.clientHeight * 0.8;
       await frame();
       sample();
-      if (step % 8 === 7) {
+      if (step % 16 === 15) {
         await new Promise((r) => setTimeout(r, 400));
         sample();
       }
