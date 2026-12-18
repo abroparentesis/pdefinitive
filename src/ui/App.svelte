@@ -59,6 +59,7 @@
   } from './tabs';
   import { applyTheme } from './theme/apply';
   import { MARK_COLORS, rgbOf } from './theme/tokens';
+  import { layerMounts, mountEvents, noteMount } from './viewer/mounts';
   import { nextRotation } from './viewer/rotation';
   import Viewer from './viewer/Viewer.svelte';
   import { DEFAULT_ZOOM } from './viewer/zoom';
@@ -122,6 +123,12 @@
 
   let tabs = $state.raw<Tabs<Tab>>(EMPTY_TABS);
   const active = $derived(activeTab(tabs));
+  // Gancho de pruebas (D-03): la pestaña activa, su estado y su documento, entre los montajes del visor.
+  $effect(() => {
+    if (!harness) return;
+    const detail = `pestaña ${active?.uid ?? '-'} ${active?.status ?? '-'}`;
+    noteMount({ what: 'tab', mounted: false, doc: active?.docId ?? null, detail });
+  });
   let recents = $state.raw<RecentFile[]>([]);
   let notice = $state.raw<Notice | null>(null);
   let opening = $state.raw<string[]>([]);
@@ -1152,6 +1159,18 @@
           writeOpfs: (name: string, bytes: number[]) => testing().writeOpfs(name, new Uint8Array(bytes)),
           failNextWrite: (kind: 'permission' | 'quota') => testing().failNextWrite(kind),
           breakEncryption: () => (breakEncryption = true),
+          // Tramo 3 (D-03): montajes del visor, las páginas y la capa de texto, y el motivo de cada
+          // montaje de la capa; `traceNote` deja una marca de la prueba entre ellos.
+          mounts: () => mountEvents(),
+          // Las anotaciones de una página como las usa el clic para seleccionar: un clic justo después
+          // de marcar o de abrir llega antes de que estén.
+          pageAnnotations: (index: number) => (viewer?.annotationsOn(index) ?? []).map((a) => a.subtype),
+          textLayers: () => layerMounts(mountEvents()),
+          // La revisión de una página de la pestaña activa: sube con cada cambio de sus anotaciones, y
+          // la página se repinta con ella (el pintado la apunta en la traza).
+          pageRevision: (index: number) => active?.annotations.revision(index) ?? 0,
+          traceNote: (label: string) =>
+            noteMount({ what: 'note', mounted: false, doc: active?.docId ?? null, detail: label }),
           savedPosition: async () => {
             const key = active?.key;
             if (!key) return null;

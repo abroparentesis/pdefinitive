@@ -153,6 +153,14 @@ Se amplía con:
 - en Chromium, `useOpfs(nombre)`: pone los bytes de la pestaña activa en un fichero del OPFS y lo hace su handle; `saveAsTarget(nombre)`: el siguiente Guardar como escribe en un handle del OPFS con ese nombre; y `opfsBytes(nombre)`;
 - `failNextWrite('permission' | 'quota')`: el siguiente `createWritable` o `write` falla así;
 - `breakEncryption()`: el siguiente guardado quita el cifrado antes de comprobar, para ejercer el fallo de CA14;
+- `pageAnnotations(página)`: las anotaciones de una página tal como las usa el clic para seleccionar. Las pruebas esperan a que estén antes de hacer clic, en vez de reintentarlo;
+- la traza de montajes:
+  - `mounts()` da, en orden, los montajes del visor, de cada página y de su capa de texto, y los repintados a resolución completa con su revisión;
+  - `textLayers()` da cada montaje de una capa de texto con su motivo;
+  - `traceNote(etiqueta)` deja una marca en la traza;
+  - `pageRevision(página)` da la revisión de una página de la pestaña activa.
+
+  Con ella se sabe si la capa de texto de una página que se ve se rehace sin que el usuario desplace, haga zum, gire o cambie de pestaña, y cuándo una página queda en reposo tras marcar o guardar;
 - en el escritorio, `PDEFINITIVE_SAVE_PAUSE` (ver «Guardar»).
 
 D-03 sigue en pie: nada de esto puede llegar al binario que se publique (antes de H5).

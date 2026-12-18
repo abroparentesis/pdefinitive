@@ -12,17 +12,22 @@
 </script>
 
 <script lang="ts">
-  import type { Rotation, TextRun } from '../../engine/engine';
+  import { onMount } from 'svelte';
+  import type { DocumentId, Rotation, TextRun } from '../../engine/engine';
+  import { nextSerial, noteMount } from './mounts';
   import { layerTransform } from './selection';
 
   let {
     runs,
+    doc,
     index,
     width,
     height,
     rotation,
   }: {
     runs: TextRun[];
+    /** Documento del motor (solo para el gancho de pruebas). */
+    doc: DocumentId;
     /** Página (desde 0). */
     index: number;
     /** Caja de la página mostrada, en px CSS. */
@@ -36,6 +41,14 @@
   const w0 = $derived(upright ? width : height);
   const h0 = $derived(upright ? height : width);
   const natural = $derived(runs.map((r) => naturalWidth(r.text)));
+
+  // Gancho de pruebas (D-03): cada montaje de la capa, con su página y su número de instancia.
+  const serial = nextSerial();
+  onMount(() => {
+    const event = { what: 'text-layer' as const, doc, page: index, serial };
+    noteMount({ ...event, mounted: true, detail: `${runs.length} trozos` });
+    return () => noteMount({ ...event, mounted: false });
+  });
 </script>
 
 <!-- Capa de texto (F-05): un trozo transparente por cada `TextRun`, del tamaño de su caja, para que la

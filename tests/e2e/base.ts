@@ -313,6 +313,21 @@ export interface HarnessWindow {
     history: () => Promise<{ undo: number; redo: number } | null>;
     /** Espera a que terminen los cambios ya pedidos a la pestaña. */
     settled: () => Promise<void>;
+    /** Las anotaciones de una página (desde 0) como las usa el clic para seleccionarlas. */
+    pageAnnotations: (index: number) => string[];
+    /** Montajes del visor, de las páginas y de su capa de texto, y repintados ('paint', «rN»). */
+    mounts: () => {
+      at: number;
+      what: string;
+      mounted: boolean;
+      doc: number | null;
+      page?: number;
+      detail?: string;
+    }[];
+    /** Cada montaje de una capa de texto, con su motivo ('primera' si es el primero de su página). */
+    textLayers: () => { at: number; doc: number; page: number; reason: string }[];
+    /** La revisión de una página (desde 0) de la pestaña activa. */
+    pageRevision: (index: number) => number;
     dirty: () => boolean;
     /** Los cambios netos de la pestaña activa, como los aplica el motor al guardar (D-02). */
     changes: () => Promise<SaveChange[]>;

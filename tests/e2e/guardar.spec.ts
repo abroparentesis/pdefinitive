@@ -137,6 +137,54 @@ test('CA8, CA10 (fixture), CA15 and CA22: Ctrl+S and Save in the menu write the 
   await expect.poll(() => engineKinds(page)).toEqual(['Highlight', 'Underline']);
 });
 
+test('CA8: the visible text layer keeps its nodes through a mark, a save and the repaint at rest (a selection in progress is not lost)', async ({
+  page,
+}) => {
+  await page.goto('/?harness');
+  await openPainted(page, TEXTO);
+  const spans = '[data-text-layer="1"] > span';
+  await expect(page.locator(spans).first()).toBeVisible();
+  const tagged = await page.evaluate((selector) => {
+    const w = window as unknown as { taggedSpans: Element[] };
+    w.taggedSpans = [...document.querySelectorAll(selector)];
+    return w.taggedSpans.length;
+  }, spans);
+  expect(tagged).toBeGreaterThan(0);
+  await dragLine(page, 1, KNOWN_LINE);
+  await page.keyboard.press('h');
+  await saveByUser(page);
+  // En reposo: la página 1, pintada a resolución completa con la revisión de después de marcar.
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const h = (window as unknown as HarnessWindow).__harness;
+        const doc = h.docId();
+        const last = h
+          .mounts()
+          .filter((e) => e.what === 'paint' && e.doc === doc && e.page === 0)
+          .at(-1);
+        return h.pageRevision(0) > 0 && last?.detail === `r${h.pageRevision(0)}`;
+      }),
+    )
+    .toBe(true);
+  await expect(page.locator('[data-page="1"]')).toHaveAttribute('data-resolution', 'full');
+  const after = await page.evaluate((selector) => {
+    const before = (window as unknown as { taggedSpans: Element[] }).taggedSpans;
+    const now = [...document.querySelectorAll(selector)];
+    return {
+      count: now.length,
+      same: now.length === before.length && now.every((s, k) => s === before[k]),
+      detached: before.filter((s) => !s.isConnected).length,
+    };
+  }, spans);
+  expect(after).toEqual({ count: tagged, same: true, detached: 0 });
+  expect(
+    await page.evaluate(() =>
+      (window as unknown as HarnessWindow).__harness.textLayers().filter((m) => m.reason !== 'primera'),
+    ),
+  ).toEqual([]);
+});
+
 test('CA8 and CA4: what is created and deleted before saving never reaches the file, not even hidden; a kept note goes to /Contents with its Popup and no /T', async ({
   page,
 }) => {
@@ -583,13 +631,14 @@ test('CA14 with every usual encryption (RC4 of 40 and 128 bits, AES-128 and AES-
     }
     await waitPainted(page, 1);
   };
-  /** Selecciona la anotación de una línea con un clic, cuando ya está: en WebKit, un clic justo
-   *  después de marcar o de abrir llegaba antes que ella (CI, fa9d764). */
+  /** Selecciona el subrayado de una línea con un clic, cuando la página ya lo tiene entre las suyas:
+   *  en WebKit, un clic justo después de marcar o de abrir llegaba antes que él (CI, fa9d764). */
   const selectMark = async (line: Locator) => {
-    await expect(async () => {
-      if (!(await outline(page).count())) await line.click();
-      await expect(outline(page)).toHaveCount(1, { timeout: 1000 });
-    }).toPass({ timeout: 15_000 });
+    await expect
+      .poll(() => page.evaluate(() => (window as unknown as HarnessWindow).__harness.pageAnnotations(0)))
+      .toContain('Underline');
+    await line.click();
+    await expect(outline(page)).toHaveCount(1);
   };
   await page.goto('/?harness');
   for (const { name, user } of ENCRYPTED) {

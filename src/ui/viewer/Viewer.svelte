@@ -32,6 +32,7 @@
     type Layout,
   } from './layout';
   import NoteEditor from './NoteEditor.svelte';
+  import { nextSerial, noteMount } from './mounts';
   import Page from './Page.svelte';
   import { currentPixelRatio, watchPixelRatio } from './pixelRatio';
   import { rotateArea, rotatePoint } from './rotation';
@@ -644,6 +645,12 @@
 
   /** Lleva a la vista un punto de una página (la entrada de la vista Anotaciones), en fracciones de la
    *  página mostrada sin girar, como una coincidencia de la búsqueda. */
+  /** Gancho de pruebas (D-03): las anotaciones de una página tal como las usa el clic para
+   *  seleccionarlas (se leen de nuevo tras cada cambio de la página). */
+  export function annotationsOn(index: number): Annotation[] {
+    return pageAnnotations.get(index) ?? [];
+  }
+
   export function revealPoint(page: number, top: number, left: number) {
     const area = { left, top, right: Math.min(1, left + 0.02), bottom: Math.min(1, top + 0.02) };
     showMatch({ page, areas: [area] });
@@ -858,6 +865,13 @@
     touches.delete(event.pointerId);
     if (touches.size < 2) pinch = null;
   }
+
+  // Gancho de pruebas (D-03): cada montaje del visor.
+  const serial = nextSerial();
+  onMount(() => {
+    noteMount({ what: 'viewer', mounted: true, doc: id, serial });
+    return () => noteMount({ what: 'viewer', mounted: false, doc: id, serial });
+  });
 
   onMount(() => {
     if (autofocus) container.focus({ preventScroll: true });

@@ -8,12 +8,16 @@
 // todas deben estar en la carpeta temporal.
 // Sesión principal (recargada con `?harness`):
 //   guardar (CA8, CA22)          Ctrl+S en el mismo fichero: anexo incremental, sin temporales; lo
-//                                creado y deshecho antes de guardar no llega al fichero (D-02)
+//                                creado y deshecho antes de guardar no llega al fichero (D-02); la
+//                                capa de texto que se ve conserva sus nodos al marcar, guardar y
+//                                repintar en reposo
 //   guardar-otra-vez (CA8)       otro cambio y Ctrl+S: el fichero empieza por el guardado anterior
 //   guardar-como (CA9)           Ctrl+Shift+S a un fichero nuevo: se escribe, el original no cambia y
 //                                la pestaña y el reciente pasan al nuevo
 //   bloqueado (CA12)             otra app tiene el fichero abierto sin compartir: no se escribe, se
-//                                avisa, y al soltarlo se guarda
+//                                avisa, y al soltarlo (de verdad: se puede abrir para escribir) se
+//                                guarda; en cada Ctrl+S, la app nunca da por guardado sin que cambie
+//                                el hash
 //   solo-lectura (CA12)          fichero de solo lectura: no se escribe y se avisa
 //   cambiado-fuera (CA12, CA13)  cambiado por otra app: Guardar avisa y no escribe; su acción
 //                                «Guardar como…» guarda en un fichero nuevo
@@ -34,25 +38,31 @@
 //   reabrir-tras-caida (CA12)    al volver a abrirlo se ve la anotación
 //   solo-en-temporal (CA9, CA12) toda ruta que llegó a write_atomic está en la carpeta temporal
 // Cada fallo apunta el hash del destino antes y después y los temporales que quedan (`failures`).
+// Sin reintentos: se espera al estado correcto (la capa de texto, las anotaciones de la página, el
+// bloqueo suelto). Cada comprobación cuenta los montajes de las capas de texto (traza del gancho de
+// pruebas, D-03): una capa rehecha sin cambiar de pestaña es un fallo de la app. Si una selección por
+// arrastre falla, quedan una captura y la traza desde que se abrió el fichero.
 // Al terminar no debe quedar ningún pdefinitive.exe.
 // Las funciones que se pasan a `page.evaluate` corren en la WebView2, con sus globales:
 /* global window, document */
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   appendFileSync,
   chmodSync,
+  closeSync,
   copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { freemem, tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ROOT, appProcesses, connect, launch, processTree, sleep, waitForExit } from './cdp.mjs';
 import { ENCRYPTED, FIXTURE_PASSWORD, KNOWN_LINE, PROTECTED_LINE, TEXT_LINES } from './generate-fixtures.mjs';
@@ -84,19 +94,59 @@ const TEXT = {
 const results = [];
 const failures = [];
 const figures = {};
+/** La página de la sesión principal, con el gancho: en ella se apuntan los montajes (D-03). */
+let tracePage = null;
+/** Deja una marca en la traza de montajes de la app. */
+const traceNote = (label) =>
+  tracePage?.evaluate((l) => window.__harness?.traceNote(l), label).catch(() => {});
+/**
+ * Montajes de la capa de texto desde la marca `label` que no son el primero de su página, contados
+ * por «documento:página motivo»: una capa que se rehace sin que la prueba desplace, haga zum, gire o
+ * cambie de pestaña es un fallo de la app (se perdería la selección a mitad).
+ */
+const remountsSince = (label) =>
+  tracePage
+    ?.evaluate((l) => {
+      const h = window.__harness;
+      const events = h.mounts();
+      let since = 0;
+      for (let k = events.length - 1; k >= 0; k--)
+        if (events[k].what === 'note' && events[k].detail === l) {
+          since = events[k].at;
+          break;
+        }
+      const counts = {};
+      for (const m of h.textLayers())
+        if (m.at >= since && m.reason !== 'primera') {
+          const key = `${m.doc}:${m.page + 1} ${m.reason}`;
+          counts[key] = (counts[key] ?? 0) + 1;
+        }
+      return counts;
+    }, label)
+    .catch(() => null) ?? null;
 async function check(name, criteria, run) {
   const t0 = Date.now();
   console.log(`… ${name}`); // progreso: si algo se cuelga, se sabe dónde
+  const label = `check ${name}`;
+  await traceNote(label);
   try {
     const details = (await run()) ?? {};
-    results.push({ name, criteria, ok: true, s: (Date.now() - t0) / 1000, details });
+    const layers = await remountsSince(label);
+    // Las comprobaciones no desplazan, no hacen zum ni giran: una capa de texto rehecha que no venga de
+    // cambiar de pestaña es un fallo de la app.
+    const own = Object.keys(layers ?? {}).filter((k) => !k.endsWith('visor: cambio de pestaña'));
+    assert(own.length === 0, `capa de texto rehecha sin cambiar de pestaña: ${own.join('; ')}`);
+    results.push({ name, criteria, ok: true, s: (Date.now() - t0) / 1000, details, layers });
   } catch (error) {
+    const layers = await remountsSince(label);
     results.push({
       name,
       criteria,
       ok: false,
       s: (Date.now() - t0) / 1000,
       error: String(error?.message ?? error),
+      layers,
+      trace: error?.trace,
     });
   }
 }
@@ -157,6 +207,53 @@ Write-Output 'held'
 Start-Sleep -Seconds 600
 `;
 
+/**
+ * Los procesos con esos pid que existen ahora: pid, padre, nombre y hora de creación (ms). Con la hora
+ * se distingue un proceso que sigue vivo de otro nuevo al que Windows dio el mismo pid.
+ */
+function processInfo(pids) {
+  if (pids.length === 0) return [];
+  const filter = pids.map((p) => `ProcessId=${p}`).join(' or ');
+  const out = execFileSync(
+    'powershell.exe',
+    [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Get-CimInstance Win32_Process -Filter '${filter}' | Select-Object ProcessId,ParentProcessId,Name,` +
+        `@{n='Created';e={([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds()}} | ConvertTo-Json -Compress`,
+    ],
+    { encoding: 'utf8', windowsHide: true },
+  ).trim();
+  if (!out) return [];
+  const list = JSON.parse(out);
+  return Array.isArray(list) ? list : [list];
+}
+
+/**
+ * Mata el árbol de una sesión de la app y espera a que salgan esos mismos procesos (la siguiente sesión
+ * usa la misma carpeta de datos: con la WebView2 de esta viva, no arrancaría). Si a los 15 s alguno
+ * sigue vivo, falla diciendo cuál; un pid reutilizado por otro proceso no cuenta.
+ */
+async function stopSession(proc) {
+  const pids = processTree(proc.pid).map((x) => x.ProcessId);
+  const before = processInfo(pids);
+  const killedAt = Date.now();
+  killTree(proc.pid);
+  if (await waitForExit(pids, 3000)) return { reused: [] };
+  const same = (p) => before.some((b) => b.ProcessId === p.ProcessId && b.Created === p.Created);
+  let now = processInfo(pids);
+  while (now.some(same) && Date.now() - killedAt < 15_000) {
+    await sleep(500);
+    now = processInfo(pids);
+  }
+  const alive = now.filter(same);
+  const describe = (p) => `${p.Name} ${p.ProcessId} (padre ${p.ParentProcessId})`;
+  assert(alive.length === 0, `la sesión matada sigue viva a los 15 s: ${alive.map(describe).join(', ')}`);
+  // Los que quedan son otros procesos con un pid reutilizado: se apuntan, no son de la app.
+  return { reused: now.map((p) => `${describe(p)}, creado ${p.Created - killedAt} ms después`) };
+}
+
 async function holdOpen(path) {
   const child = powershell(HOLD_FILE, { PD_PATH: path });
   let out = '';
@@ -210,6 +307,7 @@ async function checks() {
     const session = await connect(app);
     browser = session.browser;
     const page = session.page;
+    tracePage = page;
     trackWrites(page);
     await page.locator('[data-page="1"][data-state="painted"]').waitFor({ timeout: 30_000 });
     // Recargada con `?harness` (como en desktop-checks.mjs): vuelve a abrir a.pdf, el argumento.
@@ -234,7 +332,9 @@ async function checks() {
       page.locator(`[data-page="${n}"][data-state="painted"]`).waitFor({ timeout: 30_000 });
     const alert = (pattern) => page.locator('[role="alert"]').filter({ hasText: pattern });
     /** Abre un fichero como «Abrir con» con la app ya abierta (instancia única) y espera a verlo. */
+    let openedAt = Date.now();
     const openFile = async (path, password) => {
+      openedAt = Date.now();
       const other = await launch({ args: [path], dataDir: data, cdp: false });
       assert(await waitExit(other, 15_000), 'el segundo lanzamiento no terminó');
       if (password) {
@@ -256,37 +356,66 @@ async function checks() {
     /** Selecciona arrastrando el ratón un trozo de la capa de texto y lo marca con `key`. */
     const mark = async (number, text, key) => {
       const run = page.locator(`[data-text-layer="${number}"] > span`).filter({ hasText: text });
-      // El 2026-12-18 una selección arrastrando falló en varias pasadas, sin causa aclarada: la capa de
-      // texto se rehízo durante el arrastre («Element is not attached») o no salió la pastilla, dos
-      // veces incluso con tres intentos. Se vuelve a arrastrar, hasta tres veces; si aun así falla,
-      // queda una captura y el estado de la selección y del foco junto al informe.
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await run.scrollIntoViewIfNeeded({ timeout: 5000 });
-          const box = await run.boundingBox();
-          await page.mouse.move(box.x + 1, box.y + box.height / 2);
-          await page.mouse.down();
-          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
-          await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
-          await page.mouse.up();
-          await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 3000 });
-          break;
-        } catch (error) {
-          if (attempt < 3) continue;
-          const shot = output.replace(/\.json$/, `-seleccion-${Date.now()}.png`);
-          await page.screenshot({ path: shot }).catch(() => {});
-          const state = await page
-            .evaluate(() => ({
-              selection: String(document.getSelection()),
-              focus: document.activeElement?.className ?? null,
-              hasFocus: document.hasFocus(),
-              visibility: document.visibilityState,
-            }))
-            .catch(() => null);
-          throw new Error(`no se pudo seleccionar «${text}» (${JSON.stringify(state)}; ${shot})`, {
-            cause: error,
-          });
-        }
+      // Nada se evalúa en la página antes de arrastrar (cambiaría los tiempos): la traza, al fallar.
+      const t0 = Date.now();
+      const steps = [];
+      try {
+        steps.push('scrollIntoViewIfNeeded');
+        await run.scrollIntoViewIfNeeded({ timeout: 5000 });
+        steps.push('boundingBox');
+        const box = await run.boundingBox();
+        steps.push(
+          `arrastre a los ${Date.now() - t0} ms ${JSON.stringify(box && { x: Math.round(box.x), y: Math.round(box.y) })}`,
+        );
+        await page.mouse.move(box.x + 1, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
+        await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
+        await page.mouse.up();
+        steps.push('pastilla');
+        await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 5000 });
+      } catch (error) {
+        // Sin reintentos: lo que pasó, para saber si fue la app o la prueba.
+        const shot = output.replace(/\.json$/, `-seleccion-${Date.now()}.png`);
+        await page.screenshot({ path: shot }).catch(() => {});
+        const state = await page
+          .evaluate(
+            ({ t0, opened, n }) => {
+              const h = window.__harness;
+              // Lo apuntado desde que se abrió el fichero, en ms desde el principio del arrastre.
+              const origin = performance.timeOrigin;
+              const events = h
+                .mounts()
+                .filter((e) => origin + e.at >= opened - 1000)
+                .map((e) => ({ ...e, t: Math.round(origin + e.at - t0) }));
+              const pageEl = document.querySelector(`[data-page="${n}"]`);
+              const box = pageEl?.getBoundingClientRect();
+              return {
+                selection: String(document.getSelection()),
+                focus: document.activeElement?.className ?? null,
+                hasFocus: document.hasFocus(),
+                visibility: document.visibilityState,
+                page: pageEl && {
+                  state: pageEl.getAttribute('data-state'),
+                  resolution: pageEl.getAttribute('data-resolution'),
+                  top: Math.round(box.top),
+                  left: Math.round(box.left),
+                },
+                spans: document.querySelectorAll(`[data-text-layer="${n}"] > span`).length,
+                scrollTop: document.querySelector('.viewer')?.scrollTop ?? null,
+                tabs: h.tabs().map((t) => `${t.name} ${t.status} ${t.zoom?.kind ?? ''}`),
+                events: events.slice(-60),
+              };
+            },
+            { t0, opened: openedAt, n: number },
+          )
+          .catch((e) => ({ evaluate: String(e) }));
+        const failed = new Error(
+          `no se pudo seleccionar «${text}» en el paso ${steps.at(-1)}: ${String(error.message).split('\n')[0]} (${shot})`,
+          { cause: error },
+        );
+        failed.trace = { steps, ...state };
+        throw failed;
       }
       await page.keyboard.press(key);
       await settled();
@@ -316,6 +445,14 @@ async function checks() {
 
     await check('guardar', 'CA8, CA22', async () => {
       const original = readFileSync(a);
+      const spans = '[data-text-layer="1"] > span';
+      // La capa de texto llega después del pintado (se pide al motor cuando la página está pintada).
+      await page.locator(spans).first().waitFor({ timeout: 15_000 });
+      const tagged = await page.evaluate((s) => {
+        window.taggedSpans = [...document.querySelectorAll(s)];
+        return window.taggedSpans.length;
+      }, spans);
+      assert(tagged > 0, 'sin capa de texto en la página 1');
       await mark(1, KNOWN_LINE, 'h');
       // Creado y deshecho sin guardar entre medias: no debe llegar al fichero (CA8, D-02).
       await mark(1, LINE(2), 'n');
@@ -347,12 +484,42 @@ async function checks() {
       const annotations = await onDisk(a);
       assert(JSON.stringify(annotations) === '[["Highlight"]]', `en disco: ${JSON.stringify(annotations)}`);
       assert(JSON.stringify(await history()) === '{"undo":0,"redo":0}', 'el historial no se vació');
+      // La capa de texto que se ve conserva sus nodos al marcar, guardar y repintar en reposo (la
+      // página 1, pintada a resolución completa con su última revisión): no se pierde una selección.
+      await until(
+        () =>
+          page.evaluate(() => {
+            const h = window.__harness;
+            const doc = h.docId();
+            const last = h
+              .mounts()
+              .filter((e) => e.what === 'paint' && e.doc === doc && e.page === 0)
+              .at(-1);
+            const el = document.querySelector('[data-page="1"]');
+            return last?.detail === `r${h.pageRevision(0)}` && el?.dataset.resolution === 'full';
+          }),
+        15_000,
+        'la página 1 no quedó en reposo',
+      );
+      const layer = await page.evaluate((s) => {
+        const before = window.taggedSpans;
+        const now = [...document.querySelectorAll(s)];
+        return {
+          count: now.length,
+          same: now.length === before.length && now.every((x, k) => x === before[k]),
+          detached: before.filter((x) => !x.isConnected).length,
+        };
+      }, spans);
+      assert(
+        layer.same && layer.count === tagged && layer.detached === 0,
+        `la capa de texto se rehízo: ${JSON.stringify({ tagged, ...layer })}`,
+      );
       figures.anexo_fixture = {
         original: original.length,
         saved: saved.length,
         annex: saved.length - original.length,
       };
-      return figures.anexo_fixture;
+      return { ...figures.anexo_fixture, sameLayer: tagged };
     });
 
     await check('guardar-otra-vez', 'CA8', async () => {
@@ -403,21 +570,88 @@ async function checks() {
       await openFile(b);
       await mark(1, KNOWN_LINE, 'h');
       const before = sha(b);
+      const attempts = [];
+      /** Lo que muestra la app tras un Ctrl+S (aviso, indicador de cambios) y el fichero en disco. */
+      const snapshot = async (when) => {
+        const shown = await page.evaluate(() => ({
+          alert: [...document.querySelectorAll('[role="alert"]')]
+            .map((e) => e.textContent.trim())
+            .join(' | '),
+          indicator: document.querySelectorAll('[role="tab"][aria-selected="true"] .unsaved').length,
+          dirty: window.__harness.dirty(),
+        }));
+        let hash;
+        try {
+          hash = sha(b);
+        } catch (error) {
+          hash = `ilegible: ${error.code}`;
+        }
+        const readable = !hash.startsWith('ilegible');
+        const entry = {
+          when,
+          ms: Date.now() - t0,
+          ...shown,
+          sha: hash,
+          changed: readable ? hash !== before : null,
+        };
+        if (readable) entry.onDisk = JSON.stringify(await onDisk(b));
+        attempts.push(entry);
+        return entry;
+      };
+      const t0 = Date.now();
+      /** Ctrl+S y, cuando el guardado termina (va en la cola de cambios), lo que se ve. */
+      const attempt = async (when) => {
+        await page.keyboard.press('Control+S');
+        await settled();
+        const entry = await snapshot(when);
+        // Nunca da por guardado sin que cambie el fichero (constitución §3).
+        const fail = (message) => {
+          const error = new Error(`${message}: ${JSON.stringify(attempts)}`);
+          error.trace = { attempts };
+          throw error;
+        };
+        if (!entry.dirty && entry.changed !== true)
+          fail(`${when}: da por guardado y el fichero no cambió (o no se puede leer)`);
+        if (entry.dirty && entry.changed === true)
+          fail(`${when}: el fichero cambió y la app sigue con cambios`);
+        return entry;
+      };
       const holder = await holdOpen(b);
       try {
-        await page.keyboard.press('Control+S');
-        await alert(TEXT.locked).waitFor({ timeout: 15_000 });
-        await settled();
-        assert(await dirty(), 'se perdieron los cambios');
+        const held = await attempt('bloqueado');
+        assert(
+          held.dirty && held.indicator === 1 && TEXT.locked.test(held.alert),
+          'sin el aviso o sin los cambios',
+        );
       } finally {
         killTree(holder.pid);
         await waitExit(holder, 5000);
       }
-      // Mientras la otra app lo tiene abierto no se puede leer: el hash, en cuanto lo suelta.
+      // Windows puede soltar el bloqueo algo después de que salga el proceso: se espera a poder abrirlo
+      // para escribir, como lo abrirá la app (sin escribir nada).
+      const killed = Date.now();
+      await until(
+        () => {
+          try {
+            closeSync(openSync(b, 'r+'));
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        10_000,
+        'el fichero sigue bloqueado',
+      );
+      const releaseMs = Date.now() - killed;
+      await snapshot('soltado');
       failure('bloqueado', 'CA12', b, before);
-      await saveNow();
-      assert(JSON.stringify(await onDisk(b)) === '[["Highlight"]]', 'al soltarlo no se guardó');
-      return failures.at(-1);
+      const released = await attempt('tras soltarlo');
+      if (released.dirty || released.onDisk !== '[["Highlight"]]') {
+        const error = new Error(`al soltarlo no se guardó: ${JSON.stringify(attempts)}`);
+        error.trace = { attempts };
+        throw error;
+      }
+      return { ...failures.at(-1), releaseMs, attempts };
     });
 
     await check('solo-lectura', 'CA12', async () => {
@@ -500,18 +734,16 @@ async function checks() {
       const NOTE = 'Año ñandú, prueba';
       const line = () => page.locator('[data-text-layer="1"] > span').filter({ hasText: PROTECTED_LINE });
       const noteField = () => page.getByRole('textbox', { name: /^(Texto de la nota|Note text)$/ });
-      /** Un clic en el subrayado lo selecciona, y N abre el editor de su nota. */
+      /** Cuando la página ya tiene el subrayado entre los suyos, un clic lo selecciona y N abre el
+       *  editor de su nota. */
       const editNote = async () => {
-        for (let attempt = 1; ; attempt++) {
-          try {
-            await line().click();
-            await page.locator('[data-selected-annotation]').waitFor({ timeout: 3000 });
-            break;
-          } catch (error) {
-            if (attempt === 3)
-              throw new Error(`el clic no selecciona el subrayado: ${error.message}`, { cause: error });
-          }
-        }
+        await until(
+          async () => (await page.evaluate(() => window.__harness.pageAnnotations(0))).includes('Underline'),
+          10_000,
+          'el subrayado no llegó a la página',
+        );
+        await line().click();
+        await page.locator('[data-selected-annotation]').waitFor({ timeout: 5000 });
         await page.keyboard.press('n');
         await noteField().waitFor({ timeout: 5000 });
       };
@@ -730,9 +962,7 @@ async function checks() {
     // La instancia única mandaría los ficheros a la app de antes si siguiera abierta.
     if (app.exitCode === null) {
       await disconnect();
-      const pids = processTree(app.pid).map((x) => x.ProcessId);
-      killTree(app.pid);
-      await waitForExit(pids, 15_000);
+      await stopSession(app);
     }
     const pauseData = join(work, 'datos-pausa');
     mkdirSync(pauseData);
@@ -745,7 +975,18 @@ async function checks() {
         env: step ? { PDEFINITIVE_SAVE_PAUSE: step } : {},
       });
       apps.push(paused);
-      const s = await connect(paused);
+      let s;
+      try {
+        s = await connect(paused);
+      } catch (error) {
+        // Para saber por qué: la app salió (y con qué), o sigue viva sin su WebView2, o sin memoria.
+        const tree = processTree(paused.pid).map((x) => x.Name);
+        const state = paused.exitCode === null ? 'viva' : `salió con ${paused.exitCode}`;
+        throw new Error(
+          `${error.message} (app ${state}; procesos: ${tree.join(', ') || 'ninguno'}; libres ${(freemem() / 1e9).toFixed(1)} GB)`,
+          { cause: error },
+        );
+      }
       browser = s.browser;
       trackWrites(s.page);
       await s.page.locator('[data-page="1"][data-state="painted"]').waitFor({ timeout: 30_000 });
@@ -763,12 +1004,13 @@ async function checks() {
       await pg.keyboard.press(key);
       await pg.locator('.unsaved').first().waitFor({ timeout: 5000 });
     };
+    /** pid reutilizados por otros procesos al matar una sesión (se apuntan en el informe). */
+    const reusedPids = [];
     const kill = async (paused) => {
       await disconnect();
-      const pids = processTree(paused.pid).map((x) => x.ProcessId);
-      killTree(paused.pid);
-      await waitForExit(pids, 15_000);
+      reusedPids.push(...(await stopSession(paused)).reused);
     };
+    let renamed = false;
 
     await check('caida-con-temporal', 'CA12', async () => {
       const before = sha(p);
@@ -801,12 +1043,14 @@ async function checks() {
       await markIn(pg, KNOWN_LINE, 'h');
       await pg.keyboard.press('Control+S');
       await until(() => sha(p) !== before, 15_000, 'el destino no cambió');
+      renamed = true;
       await sleep(300);
       await kill(paused);
       return { removed: leftBefore };
     });
 
     await check('caida-tras-renombrar', 'CA12', async () => {
+      assert(renamed, 'sin guardado que comprobar: arranque-limpia no llegó a guardar');
       const saved = readFileSync(p);
       assert(startsWith(saved, original), 'el destino no empieza por el original');
       assert(saved.toString('latin1').trimEnd().endsWith('%%EOF'), 'el destino no termina en %%EOF');
@@ -857,7 +1101,11 @@ async function checks() {
       const outside = written.filter((p) => !insideOf(p, work));
       assert(written.length >= 10, `solo ${written.length} escrituras apuntadas`);
       assert(outside.length === 0, `fuera de la carpeta temporal: ${outside}`);
-      return { writes: written.length, files: [...new Set(written.map((p) => p.slice(work.length + 1)))] };
+      return {
+        writes: written.length,
+        files: [...new Set(written.map((p) => p.slice(work.length + 1)))],
+        reusedPids,
+      };
     });
   } finally {
     await disconnect();

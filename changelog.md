@@ -1,5 +1,44 @@
 # Changelog
 
+## 2026-12-18 — H2, tramo 3: la intermitencia de escritorio-guardar
+
+**Hecho.**
+- Gancho de pruebas (D-03), solo con `?harness`. La app no cambia de comportamiento. El gancho ahora da:
+  - una traza de montajes: del visor, de cada página y de su capa de texto, con el motivo de cada montaje de capa;
+  - los repintados a resolución completa, con su revisión;
+  - `pageAnnotations(página)` y `pageRevision(página)`.
+- Prueba nueva en Playwright y en el escritorio, en `guardar`. Marca los nodos de la capa de texto que se ve, crea una marca, guarda, espera al repintado en reposo y comprueba que siguen siendo los mismos nodos.
+  - Se ha comprobado que detecta el fallo: con la app rota a propósito, para que rehaga la capa en cada revisión, falla con los 10 nodos desconectados.
+- `desktop-save-checks` sin reintentos:
+  - `mark()` arrastra una sola vez y no evalúa nada en la página antes. Si falla, deja una captura y la traza desde que se abrió el fichero.
+  - El clic en un subrayado ya no se reintenta: espera a que la página tenga el subrayado entre sus anotaciones. Vale para `cifrados` en el escritorio y para `selectMark` en la web.
+- Cada comprobación cuenta los montajes de las capas de texto. Una capa rehecha sin cambiar de pestaña hace fallar la comprobación.
+- `bloqueado` espera a que el bloqueo se suelte de verdad: que el fichero se pueda abrir para escribir. En cada Ctrl+S apunta el aviso, el indicador, si quedan cambios y el hash, y falla si la app da por guardado sin que el hash cambie.
+- Al matar una sesión de la app, la prueba espera a que salgan esos procesos, reconocidos por pid y hora de creación (Windows reutiliza los pid). Si alguno sigue vivo a los 15 s, el fallo dice cuál.
+- Si la app no abre CDP, el fallo dice si sigue viva, qué procesos tiene y cuánta memoria queda libre.
+- `caida-tras-renombrar` dice si `arranque-limpia` no llegó a guardar.
+
+**Probado.**
+- Diagnóstico: 52 pasadas de escritorio-guardar, con 21 selecciones por arrastre cada una.
+  - PC libre: 20 pasadas, sin fallos.
+  - PC cargado (6 hilos, CPU al 90–100 %, entre 1,5 y 2 GB libres): 11 pasadas. Claude Code paró la tanda por falta de memoria. Una pasada falló: la sesión con el gancho de pausa no abrió CDP en 60 s, y dos comprobaciones fallaron por arrastre.
+  - PC libre, sin evaluar nada antes del arrastre: 21 pasadas. Una falló: un proceso de la sesión matada seguía vivo a los 15 s.
+  - En ninguna hubo fallos de selección ni de `bloqueado`. Las 1.115 capas de texto que se rehicieron fueron todas al cambiar de pestaña.
+- `bloqueado`, en las 62 pasadas:
+  - con el fichero retenido: aviso, indicador, cambios pendientes y fichero ilegible (EBUSY);
+  - al soltarlo: el hash igual;
+  - tras guardar: sin aviso ni cambios, hash nuevo y el resaltado en disco;
+  - el bloqueo se soltó en 0 o 1 ms.
+- `pnpm test:rapido`: 324 tests y 1 saltado. `cargo test --lib`: 31.
+- `guardar.spec.ts`, tres veces en Chromium y Firefox: 21 OK y 3 saltados cada vez. Playwright entero: 146 OK y 10 saltados.
+- Escritorio, guardar: 10 de 10 pasadas seguidas con el PC libre, 16 de 16 comprobaciones en cada una.
+
+**Abierto.**
+- `pnpm test` y `pnpm test:memoria` completos: los lanza el mantenedor.
+- No se repitieron los fallos de selección de la tarea anterior ni «al soltarlo no se guardó», así que su causa sigue sin demostrar. Sus registros se perdieron. Si vuelven, la traza dirá qué pasó.
+- Dos fallos al arrancar o matar la sesión con el gancho de pausa, sin causa demostrada: 1 de 11 pasadas con carga y 1 de 21 con el PC libre. El diagnóstico nuevo dirá qué proceso queda o por qué no abre CDP.
+- La tanda con carga quedó en 11 de 20 pasadas.
+
 ## 2026-12-18 — H2, tramo 3: CA14 con todos los cifrados habituales, qpdf obligatorio en la CI y medidas de memoria que se anulan si cambia la pantalla
 
 **Hecho.**

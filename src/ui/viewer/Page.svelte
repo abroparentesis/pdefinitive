@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import {
     EngineError,
     type Annotation,
@@ -16,6 +16,7 @@
   import { t } from '../i18n/i18n.svelte';
   import type { Resolution } from './layout';
   import { rotateArea } from './rotation';
+  import { nextSerial, noteMount } from './mounts';
   import TextLayer from './TextLayer.svelte';
   import TileView from './Tile.svelte';
   import type { Tile } from './tiles';
@@ -80,6 +81,14 @@
     /** Las anotaciones editables de la página, cada vez que se leen (para seleccionarlas). */
     onannotations?: (index: number, list: Annotation[]) => void;
   } = $props();
+
+  // Gancho de pruebas (D-03): cada montaje de la página.
+  const serial = nextSerial();
+  onMount(() => {
+    const event = { what: 'page' as const, doc: id, page: index, serial };
+    noteMount({ ...event, mounted: true });
+    return () => noteMount({ ...event, mounted: false });
+  });
 
   let canvasEl: HTMLCanvasElement | undefined;
   let status = $state<'pending' | 'painted' | 'error'>('pending');
@@ -162,7 +171,11 @@
           shownInverted = inverted;
           held = want;
           status = 'painted';
-          if (want === 'full') onpainted?.(index);
+          if (want === 'full') {
+            onpainted?.(index);
+            // Gancho de pruebas (D-03): con la revisión, la prueba sabe cuándo está en reposo.
+            noteMount({ what: 'paint', mounted: false, doc: id, page: index, serial, detail: `r${rev}` });
+          }
         },
         (error: unknown) => {
           if (controller.signal.aborted || (error instanceof EngineError && error.code === 'cancelled'))
@@ -308,7 +321,7 @@
     ></div>
   {/if}
   {#if runs.length > 0}
-    <TextLayer {runs} {index} {width} {height} {rotation} />
+    <TextLayer {runs} doc={id} {index} {width} {height} {rotation} />
   {/if}
   {#each links as link, k (k)}
     {@const box = rotateArea(link.area, rotation)}
