@@ -418,10 +418,10 @@ test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel
   page.on('download', (d) => downloads.push(d.suggestedFilename()));
   const dialog = page.getByRole('alertdialog', { name: '¿Guardar los cambios de texto.pdf?' });
   const tabs = page.getByRole('tab');
-  const annotate = async (on = page) => {
-    await dragLine(on, 1, KNOWN_LINE);
-    await on.keyboard.press('h');
-    await expect(unsaved(on)).toBeVisible();
+  const annotate = async () => {
+    await dragLine(page, 1, KNOWN_LINE);
+    await page.keyboard.press('h');
+    await expect(unsaved(page)).toBeVisible();
   };
   await page.goto('/?harness');
 
@@ -471,35 +471,36 @@ test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel
   } else await expect.poll(() => downloads).toEqual(['texto.pdf']);
 
   // beforeunload: con cambios, el navegador pregunta (y se queda); sin cambios, la página se cierra.
-  // Cada caso en su página: en WebKit, la misma página no se cerraba después de un aviso rechazado
-  // (CI, fa9d764), y la causa no está aclarada.
-  const asked = (on: typeof page) => {
-    const list: string[] = [];
-    on.on('dialog', (d) => {
-      list.push(d.type());
-      void d.dismiss();
-    });
-    return list;
+  // Además, en cada caso, si la app cancela el evento: es lo que hace preguntar al navegador.
+  const prevented = () => {
+    const event = new Event('beforeunload', { cancelable: true });
+    dispatchEvent(event);
+    return event.defaultPrevented;
   };
-  const closed = (on: typeof page, list: string[]) =>
-    on.isClosed() ? 'cerrada' : `abierta; diálogos: ${list.join(', ') || 'ninguno'}`;
   await openPainted(page, TEXTO);
   await annotate();
-  const askedWithChanges = asked(page);
+  expect(await page.evaluate(prevented)).toBe(true);
+  const asked: string[] = [];
+  page.on('dialog', (d) => {
+    asked.push(d.type());
+    void d.dismiss();
+  });
   await page.close({ runBeforeUnload: true });
-  await expect.poll(() => askedWithChanges).toEqual(['beforeunload']);
+  await expect.poll(() => asked).toEqual(['beforeunload']);
   expect(page.isClosed()).toBe(false);
-  // Sin cambios: anotado y deshecho, en otra página.
-  const other = await page.context().newPage();
-  await other.goto('/?harness');
-  await openPainted(other, TEXTO);
-  await annotate(other);
-  await other.keyboard.press('Control+Z');
-  await expect(unsaved(other)).toHaveCount(0);
-  const askedWithout = asked(other);
-  await other.close({ runBeforeUnload: true });
-  await expect.poll(() => closed(other, askedWithout)).toBe('cerrada');
-  expect(askedWithout).toEqual([]);
+  await page.keyboard.press('Control+Z');
+  await expect(unsaved(page)).toHaveCount(0);
+  expect(await page.evaluate(prevented)).toBe(false);
+  await page.close({ runBeforeUnload: true });
+  if (browserName === 'webkit') {
+    // En el WebKit de Playwright, cerrar con runBeforeUnload no cierra una página que no tiene ningún
+    // manejador de beforeunload, como esta sin cambios: no pregunta y la deja abierta (CI de fa9d764 y
+    // f4d3960; en una página nueva, igual). Se comprueba que no pregunta, y se cierra sin él.
+    await page.waitForTimeout(1000);
+    expect(asked).toEqual(['beforeunload']);
+    await page.close();
+  } else await expect.poll(() => page.isClosed()).toBe(true);
+  expect(asked).toEqual(['beforeunload']);
 });
 
 test('CA14: a PDF with a password is saved encrypted with the same one: reopening asks for it and shows the annotation, pdf.js reads it with it; if the encryption cannot be kept nothing is written and the app says so', async ({

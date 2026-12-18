@@ -13,7 +13,7 @@
 - `desktop-save-checks`: si una selección por arrastre falla, la repite hasta tres veces. Si una comprobación de los cifrados falla, deshace antes de cerrar, para no arrastrar a las siguientes.
 - La primera CI de estos cambios (fa9d764) falló en WebKit, que solo corre allí. Los dos tests afectados se corrigen:
   - CA14 de los cifrados: el clic en el subrayado llegaba antes que el subrayado. Ahora el test espera a que exista y a que quede seleccionado, también al reabrir.
-  - CA15: después de rechazar el aviso de `beforeunload`, la misma página no se cerraba al intentarlo sin cambios. La causa no está aclarada. El caso sin cambios pasa a otra página del mismo contexto; si falla, el mensaje dice qué diálogos salieron.
+  - CA15: sin cambios, WebKit no preguntaba (bien) pero la página no se cerraba con `runBeforeUnload`, tampoco en una página nueva. La causa probable está en el WebKit de Playwright: con `runBeforeUnload` solo cierra si la página tiene algún manejador de `beforeunload`, y la app lo quita en cuanto no hay cambios. No se ha podido ver en local, porque WebKit solo corre en la CI (spec 001). El test comprueba en los tres navegadores si la app cancela el evento: con cambios sí, sin cambios no. En WebKit, sin cambios, comprueba que no sale ningún diálogo y cierra la página sin `runBeforeUnload`.
 
 **Probado.**
 - `pnpm test:rapido`: 319 tests y 1 saltado (qpdf, en local). `cargo test --lib`: 31.
