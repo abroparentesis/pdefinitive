@@ -120,8 +120,9 @@ Los cinco de la spec, en `src/ui/theme/tokens.ts` (`MARK_COLORS`), de donde los 
   - Tabla de referencias: del mismo tipo que la del original. Clásica (`xref` y `trailer`) o en un flujo sin comprimir (`/Type /XRef`, `/W [1 4 2]`, con `/Index` y su propia entrada). Solo lleva los objetos del anexo. `/Prev` es el sitio de la última tabla del original, así que cada guardado enlaza con el anterior. `/Root`, `/Info`, `/ID` y `/Encrypt` se copian del trailer de PDFium.
   - Cifrado (CA14): `annex.ts` no cifra. PDFium cifra al guardar las cadenas y los flujos nuevos, con el algoritmo y la clave que ya tiene el fichero: la clave sale de la contraseña con la que se abrió y del `/Encrypt` original, que no cambia. `annex.ts` copia esos bytes ya cifrados y conserva el número de cada objeto, del que en AES-128 depende su clave.
     - AES-128 (V4/R4, `contrasena.pdf`): AES-128-CBC, con la clave de cada objeto (MD5 de la clave del fichero, el número y la generación del objeto, y «sAlT») y 16 bytes de IV delante. Comprobado descifrando la nota del anexo con `node:crypto`, sin PDFium.
-    - AES-256 (V5/R6): AES-256-CBC con la clave del fichero. Comprobado con pdf.js, que lee la nota con la contraseña.
-    - RC4 (PDF antiguos): es el mismo camino en PDFium, pero no está probado.
+    - AES-256 (V5/R6): AES-256-CBC con la clave del fichero.
+    - RC4 de 40 bits (V1/R2) y de 128 bits (V2/R3), en PDF antiguos: RC4 con la clave de cada objeto (MD5 de la clave del fichero, el número y la generación), sin IV.
+    - Probado con los 8 fixtures cifrados (los cuatro, cada uno con contraseña de usuario y solo con la de propietario, que abre sin pedirla pero va cifrado): subrayado con la nota «Año ñandú, prueba», guardado, cerrado y reabierto. El original queda intacto byte a byte, el `/Encrypt` (con su `/P`) es el mismo, la nota no va en claro, y la leen la app al reabrir y un documento de PDFium nuevo. Lo ejercen `annex.test.ts`, `guardar.spec.ts` (Chromium, Firefox y, en la CI, WebKit) y `desktop-save-checks.mjs` (`cifrados`). En la CI, qpdf los descifra: `--check` sin errores ni avisos, la nota tal cual y el mismo cifrado (trabajos `rapida` y `qpdf` de `ci.yml`).
   - Objeto que no está entre los permitidos:
     - si ya existía, no se escribe y vale el del original;
     - si es nuevo y lo escrito apunta a él, o si PDFium no escribió uno que hace falta, da `operation`: no hay bytes, la app avisa y el fichero queda como estaba.
@@ -170,6 +171,7 @@ Los genera `tools/generate-fixtures.mjs`, de forma determinista y con un `/ID` f
   - el certificado, con fechas de validez y número de serie fijos. La firma RSA PKCS#1 v1.5 es determinista, así que con la clave y la fecha fijas el PDF sale igual cada vez.
 - **Copia anotada del PDF de 1.000 páginas** (no es un fixture: sale de `corpus/`): `tools/annotated-copy.mjs`, con pdf-lib, escribe en un temporal una copia con un resaltado con nota en cada página. La usan CA7 (E2E-web) y CA16 (`measure-desktop.mjs`). Sin `corpus/`, se saltan.
 - `contrasena.pdf` (CA14), `texto.pdf` (CA1, CA2 y CA20) y `varias-paginas.pdf` ya existen.
+- **Cifrados de CA14** (tramo 3, constitución §3): `cifrado-rc4-40.pdf`, `cifrado-rc4-128.pdf` y `cifrado-aes-256.pdf`, con la contraseña de usuario de `contrasena.pdf` (AES-128), y `cifrado-<esquema>-propietario.pdf` de los cuatro, solo con la de propietario. Los escribe `generate-fixtures.mjs` con `node:crypto` (RC4 sale de MD5 y de su propio bucle; AES-256 R6, con el hash 2.B de ISO 32000-2), con sales y clave deterministas, sin dependencias nuevas. Llevan la línea `PROTECTED_LINE` en claro solo tras descifrar; pdf.js los abre con cada contraseña.
 
 ### Dependencias previstas (no se instalan hasta su tarea)
 

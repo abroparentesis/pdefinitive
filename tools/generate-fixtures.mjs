@@ -5,6 +5,9 @@
 // - corrupto.pdf: cabecera PDF seguida de bytes sin estructura; ningún lector puede abrirlo.
 // - contrasena.pdf: dos páginas cifradas con el gestor estándar V4/R4 AESV2 de 128 bits (ISO 32000-1
 //   §7.6). Contraseña de usuario FIXTURE_PASSWORD; la de propietario es otra.
+// - cifrado-*.pdf: las mismas dos páginas con los demás cifrados habituales (CA14, `ENCRYPTED`):
+//   RC4 de 40 bits (R2), RC4 de 128 (R3), AES-128 (R4) y AES-256 (R6), con contraseña de usuario o
+//   solo con la de propietario.
 // - indice.pdf: 12 páginas con un índice de tres niveles, un destino /XYZ en la página 7 y un
 //   marcador sin destino.
 // - enlaces.pdf: 4 páginas; en la 1, enlaces internos (GoTo y destino con nombre), URI de varios
@@ -48,6 +51,32 @@ const FIXED_DATE = new Date('2026-01-01T00:00:00Z');
 export const FIXTURE_PASSWORD = 'pdefinitive';
 const OWNER_PASSWORD = 'pdefinitive-propietario';
 
+/** Esquemas del gestor estándar de cifrado (ISO 32000-1 §7.6.3 e ISO 32000-2 §7.6.4): V, R, bytes de
+ *  la clave y método. */
+const SCHEMES = Object.freeze({
+  'rc4-40': { V: 1, R: 2, bytes: 5, method: 'RC4' },
+  'rc4-128': { V: 2, R: 3, bytes: 16, method: 'RC4' },
+  'aes-128': { V: 4, R: 4, bytes: 16, method: 'AESV2' },
+  'aes-256': { V: 5, R: 6, bytes: 32, method: 'AESV3' },
+});
+
+/** Los PDF cifrados de fixtures/ (CA14): cada esquema con contraseña de usuario (FIXTURE_PASSWORD) y
+ *  solo con la de propietario (`user` vacía: se abren sin pedirla, pero van cifrados). */
+export const ENCRYPTED = Object.freeze(
+  [
+    ['contrasena.pdf', 'aes-128', FIXTURE_PASSWORD],
+    ['cifrado-aes-128-propietario.pdf', 'aes-128', ''],
+    ['cifrado-rc4-40.pdf', 'rc4-40', FIXTURE_PASSWORD],
+    ['cifrado-rc4-40-propietario.pdf', 'rc4-40', ''],
+    ['cifrado-rc4-128.pdf', 'rc4-128', FIXTURE_PASSWORD],
+    ['cifrado-rc4-128-propietario.pdf', 'rc4-128', ''],
+    ['cifrado-aes-256.pdf', 'aes-256', FIXTURE_PASSWORD],
+    ['cifrado-aes-256-propietario.pdf', 'aes-256', ''],
+  ].map(([name, scheme, user]) => Object.freeze({ name, scheme, user, ...SCHEMES[scheme] })),
+);
+/** La línea de las dos páginas de los PDF cifrados. */
+export const PROTECTED_LINE = 'Documento protegido con contraseña para las pruebas de Pdefinitive.';
+
 const md5 = (...parts) => {
   const hash = createHash('md5');
   for (const part of parts) hash.update(part);
@@ -59,7 +88,7 @@ const fixedId = (name) => md5(`pdefinitive-fixture:${name}`);
 export const FIXED_IDS = Object.freeze(
   Object.fromEntries(
     [
-      'contrasena.pdf',
+      ...ENCRYPTED.map((e) => e.name),
       'indice.pdf',
       'enlaces.pdf',
       'texto.pdf',
@@ -211,36 +240,101 @@ function rc4Twenty(key, data) {
   return out;
 }
 
-/** Algoritmo 3: entrada /O. */
-function ownerEntry(owner, user) {
+/** Algoritmo 3: entrada /O. Con R2, una pasada de MD5 y otra de RC4; desde R3, 51 y 20. */
+function ownerEntry(owner, user, { R, bytes }) {
   let hash = md5(padPassword(owner));
-  for (let i = 0; i < 50; i++) hash = md5(hash);
-  return rc4Twenty(hash.subarray(0, 16), padPassword(user));
+  if (R >= 3) for (let i = 0; i < 50; i++) hash = md5(hash);
+  const key = hash.subarray(0, bytes);
+  return R >= 3 ? rc4Twenty(key, padPassword(user)) : rc4(key, padPassword(user));
 }
 
-/** Algoritmo 2: clave de cifrado del fichero (128 bits; /EncryptMetadata true). */
-function fileKey(user, ownerValue, permissions, firstId) {
+/** Algoritmo 2: clave de cifrado del fichero (/EncryptMetadata true). Desde R3, 50 pasadas más. */
+function fileKey(user, ownerValue, permissions, firstId, { R, bytes }) {
   const p = Buffer.alloc(4);
   p.writeInt32LE(permissions);
   let hash = md5(padPassword(user), ownerValue, p, firstId);
-  for (let i = 0; i < 50; i++) hash = md5(hash.subarray(0, 16));
-  return hash.subarray(0, 16);
+  if (R >= 3) for (let i = 0; i < 50; i++) hash = md5(hash.subarray(0, bytes));
+  return hash.subarray(0, bytes);
 }
 
-/** Algoritmo 5: entrada /U (16 bytes y 16 de relleno, aquí ceros). */
-const userEntry = (key, firstId) =>
-  Buffer.concat([rc4Twenty(key, md5(PASSWORD_PADDING, firstId)), Buffer.alloc(16)]);
+/** Entrada /U. R2, algoritmo 4: el relleno cifrado con RC4. Desde R3, algoritmo 5: 16 bytes y 16 de
+ *  relleno, aquí ceros. */
+const userEntry = (key, firstId, { R }) =>
+  R >= 3
+    ? Buffer.concat([rc4Twenty(key, md5(PASSWORD_PADDING, firstId)), Buffer.alloc(16)])
+    : rc4(key, PASSWORD_PADDING);
 
-/** Algoritmo 1 con AESV2: clave del objeto y AES-128-CBC con relleno PKCS#7, IV delante. El IV sale
- *  del número de objeto para que el resultado sea determinista. */
-function encryptObjectData(key, ref, data) {
+/** Algoritmo 1: con RC4 y AESV2, una clave por objeto (con AESV2, también «sAlT»); con AESV3, la del
+ *  fichero. AES va en CBC con relleno PKCS#7 y el IV delante; el IV sale del número de objeto para
+ *  que el resultado sea determinista. */
+function encryptObjectData(key, ref, data, { method, bytes }) {
+  const iv = md5(`pdefinitive-iv:${ref.objectNumber}:${ref.generationNumber}`);
+  if (method === 'AESV3') {
+    const cipher = createCipheriv('aes-256-cbc', key, iv);
+    return Buffer.concat([iv, cipher.update(data), cipher.final()]);
+  }
   const suffix = Buffer.alloc(5);
   suffix.writeUIntLE(ref.objectNumber, 0, 3);
   suffix.writeUInt16LE(ref.generationNumber, 3);
+  if (method === 'RC4') return rc4(md5(key, suffix).subarray(0, Math.min(bytes + 5, 16)), data);
   const objectKey = md5(key, suffix, Buffer.from('sAlT', 'latin1'));
-  const iv = md5(`pdefinitive-iv:${ref.objectNumber}:${ref.generationNumber}`);
   const cipher = createCipheriv('aes-128-cbc', objectKey, iv);
   return Buffer.concat([iv, cipher.update(data), cipher.final()]);
+}
+
+const sha = (bits, ...parts) => {
+  const hash = createHash(`sha${bits}`);
+  for (const part of parts) hash.update(part);
+  return hash.digest();
+};
+
+/** AES-256 sin relleno, en CBC con IV a cero (/UE, /OE) o en ECB (/Perms). */
+function aes256(key, data, mode) {
+  const cipher = createCipheriv(`aes-256-${mode}`, key, mode === 'cbc' ? Buffer.alloc(16) : null);
+  cipher.setAutoPadding(false);
+  return Buffer.concat([cipher.update(data), cipher.final()]);
+}
+
+/** Algoritmo 2.B (ISO 32000-2 §7.6.4.3.4): el hash de R6, de 64 rondas o más. */
+function hashR6(password, salt, userEntry = Buffer.alloc(0)) {
+  let k = sha(256, password, salt, userEntry);
+  let e = Buffer.alloc(1);
+  for (let round = 0; round < 64 || e.at(-1) > round - 32; round++) {
+    const block = Buffer.concat([password, k, userEntry]);
+    const cipher = createCipheriv('aes-128-cbc', k.subarray(0, 16), k.subarray(16, 32));
+    cipher.setAutoPadding(false);
+    e = Buffer.concat([cipher.update(Buffer.concat(Array(64).fill(block))), cipher.final()]);
+    const sum = e.subarray(0, 16).reduce((total, byte) => total + byte, 0);
+    k = sha([256, 384, 512][sum % 3], e);
+  }
+  return k.subarray(0, 32);
+}
+
+/** R6 (AESV3): la clave del fichero, de 32 bytes, y /U, /UE, /O, /OE y /Perms (algoritmos 8, 9 y
+ *  10). Las sales y los bytes al azar de /Perms salen del nombre del fixture. */
+function entriesR6(name, user, owner, permissions) {
+  const seeded = (what, size) => sha(256, `pdefinitive-fixture:${name}:${what}`).subarray(0, size);
+  const key = seeded('clave', 32);
+  const [userValidation, userKey, ownerValidation, ownerKey] = ['uvs', 'uks', 'ovs', 'oks'].map((s) =>
+    seeded(s, 8),
+  );
+  const userBytes = Buffer.from(user, 'utf8').subarray(0, 127);
+  const ownerBytes = Buffer.from(owner, 'utf8').subarray(0, 127);
+  const U = Buffer.concat([hashR6(userBytes, userValidation), userValidation, userKey]);
+  const O = Buffer.concat([hashR6(ownerBytes, ownerValidation, U), ownerValidation, ownerKey]);
+  const perms = Buffer.alloc(16);
+  perms.writeInt32LE(permissions, 0);
+  perms.writeUInt32LE(0xffffffff, 4);
+  perms.write('Tadb', 8, 'latin1'); // T: /EncryptMetadata true
+  seeded('perms', 4).copy(perms, 12);
+  return {
+    key,
+    O,
+    U,
+    OE: aes256(hashR6(ownerBytes, ownerKey, U), key, 'cbc'),
+    UE: aes256(hashR6(userBytes, userKey), key, 'cbc'),
+    Perms: aes256(key, perms, 'ecb'),
+  };
 }
 
 /** Cifra en sitio las cadenas de un objeto directo (diccionarios y matrices, recursivo). */
@@ -259,16 +353,30 @@ function encryptStrings(object, encrypt) {
   }
 }
 
-/** Cifra todo el documento con el gestor estándar V4/R4 AESV2. Necesita el /ID ya puesto. */
-async function encryptDocument(pdf, { user, owner, permissions = -4 }) {
+/** Cifra todo el documento con el gestor estándar y el esquema dado (`SCHEMES`). Necesita el /ID ya
+ *  puesto. */
+async function encryptDocument(pdf, { name, user, owner, permissions = -4, scheme = 'aes-128' }) {
+  const params = SCHEMES[scheme];
   await pdf.flush(); // las fuentes se incrustan al guardar: antes de cifrar, que existan
   const context = pdf.context;
   const firstId = Buffer.from(context.trailerInfo.ID.get(0).asBytes());
-  const ownerValue = ownerEntry(owner, user);
-  const key = fileKey(user, ownerValue, permissions, firstId);
+  let key;
+  let entries;
+  if (params.R === 6) {
+    ({ key, ...entries } = entriesR6(name, user, owner, permissions));
+    // Como Acrobat: AES-256 en un PDF 1.7, con la extensión de nivel 8 de Adobe.
+    pdf.catalog.set(
+      PDFName.of('Extensions'),
+      context.obj({ ADBE: { BaseVersion: PDFName.of('1.7'), ExtensionLevel: 8 } }),
+    );
+  } else {
+    const O = ownerEntry(owner, user, params);
+    key = fileKey(user, O, permissions, firstId, params);
+    entries = { O, U: userEntry(key, firstId, params) };
+  }
 
   for (const [ref, object] of context.enumerateIndirectObjects()) {
-    const encrypt = (data) => encryptObjectData(key, ref, data);
+    const encrypt = (data) => encryptObjectData(key, ref, data, params);
     if (object instanceof PDFStream) {
       const dict = object.dict.clone(context);
       encryptStrings(dict, encrypt);
@@ -281,43 +389,49 @@ async function encryptDocument(pdf, { user, owner, permissions = -4 }) {
   }
 
   // El diccionario /Encrypt y el /ID no se cifran: se añaden después.
-  const standardFilter = context.obj({
-    Type: 'CryptFilter',
-    CFM: 'AESV2',
-    AuthEvent: 'DocOpen',
-    Length: 16,
-  });
+  const hex = (bytes) => PDFHexString.of(bytes.toString('hex'));
+  const filters =
+    params.V >= 4
+      ? {
+          CF: context.obj({
+            StdCF: context.obj({
+              Type: 'CryptFilter',
+              CFM: params.method,
+              AuthEvent: 'DocOpen',
+              Length: params.R === 6 ? 32 : 16,
+            }),
+          }),
+          StmF: PDFName.of('StdCF'),
+          StrF: PDFName.of('StdCF'),
+        }
+      : {};
   context.trailerInfo.Encrypt = context.register(
     context.obj({
       Filter: 'Standard',
-      V: 4,
-      R: 4,
-      Length: 128,
-      CF: context.obj({ StdCF: standardFilter }),
-      StmF: PDFName.of('StdCF'),
-      StrF: PDFName.of('StdCF'),
-      O: PDFHexString.of(ownerValue.toString('hex')),
-      U: PDFHexString.of(userEntry(key, firstId).toString('hex')),
+      V: params.V,
+      R: params.R,
+      Length: params.bytes * 8,
+      ...filters,
+      O: hex(entries.O),
+      U: hex(entries.U),
+      ...(params.R === 6 ? { OE: hex(entries.OE), UE: hex(entries.UE) } : {}),
       P: PDFNumber.of(permissions),
+      ...(params.R === 6 ? { Perms: hex(entries.Perms) } : {}),
     }),
   );
 }
 
-async function passwordProtected() {
+/** Dos páginas con una línea conocida (`PROTECTED_LINE`), cifradas como dice `ENCRYPTED`. */
+async function passwordProtected({ name, scheme, user }) {
   const pdf = await PDFDocument.create({ updateMetadata: false });
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   for (let i = 1; i <= 2; i++) {
     const page = pdf.addPage(A4);
     page.drawText(`Página ${i} de 2`, { x: 72, y: A4[1] - 120, size: 36, font });
-    page.drawText('Documento protegido con contraseña para las pruebas de Pdefinitive.', {
-      x: 72,
-      y: A4[1] - 170,
-      size: 12,
-      font,
-    });
+    page.drawText(PROTECTED_LINE, { x: 72, y: A4[1] - 170, size: 12, font });
   }
-  setId(pdf, 'contrasena.pdf');
-  await encryptDocument(pdf, { user: FIXTURE_PASSWORD, owner: OWNER_PASSWORD });
+  setId(pdf, name);
+  await encryptDocument(pdf, { name, user, owner: OWNER_PASSWORD, scheme });
   return pdf.save({ useObjectStreams: false });
 }
 
@@ -883,7 +997,9 @@ export async function buildFixtures() {
   return {
     'varias-paginas.pdf': await multiPage(),
     'corrupto.pdf': corrupt(),
-    'contrasena.pdf': await passwordProtected(),
+    ...Object.fromEntries(
+      await Promise.all(ENCRYPTED.map(async (e) => [e.name, await passwordProtected(e)])),
+    ),
     'indice.pdf': await withOutline(),
     'enlaces.pdf': await withLinks(),
     'texto.pdf': await withText(),

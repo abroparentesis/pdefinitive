@@ -5,7 +5,14 @@ import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
-import { FIXTURE_PASSWORD, KNOWN_LINE, SIGNED } from '../../tools/generate-fixtures.mjs';
+import {
+  ENCRYPTED,
+  FIXTURE_PASSWORD,
+  KNOWN_LINE,
+  PROTECTED_LINE,
+  SIGNED,
+} from '../../tools/generate-fixtures.mjs';
+import { containsPlain, encryptionOf } from '../../tools/qpdf-check.mjs';
 import { checkAnnexes, verifySignatures } from '../../tools/verify-signature.mjs';
 import {
   LINE,
@@ -14,7 +21,9 @@ import {
   activeName,
   annotationsIn,
   dragLine,
+  engineNotes,
   history,
+  keepForQpdf,
   noteEditor,
   noteField,
   opfsBytes,
@@ -115,6 +124,7 @@ test('CA8, CA10 (fixture), CA15 and CA22: Ctrl+S and Save in the menu write the 
   await expect(unsaved(page)).toHaveCount(0);
   expect(startsWith(second, first), 'el primer anexo, intacto').toBe(true);
   expect((await annotationsIn(second))[0].map((a) => a.subtype)).toEqual(['Highlight', 'Underline']);
+  keepForQpdf(browserName, 'texto.pdf', second);
 
   // Se reabre en la app con las anotaciones.
   const path = join(tmp, 'guardado.pdf');
@@ -344,6 +354,7 @@ test('CA11 and CA4: the signed fixture with a highlight and its note, saved by O
     ['Highlight', 'Nota después de firmar', ''],
     ['Popup', 'Nota después de firmar', ''],
   ]);
+  keepForQpdf(browserName, 'firmado.pdf', saved, { note: 'Nota después de firmar' });
 });
 
 test('CA10: the 1,000-page PDF gone through, searched and highlighted saves an annex under 64 KB', async ({
@@ -534,6 +545,60 @@ test('CA14: a PDF with a password is saved encrypted with the same one: reopenin
   writeFileSync(reopened, saved);
   await unlock(reopened);
   await expect.poll(() => engineKinds(page)).toEqual(['Highlight']);
+});
+
+test('CA14 with every usual encryption (RC4 of 40 and 128 bits, AES-128 and AES-256; with a user password or only an owner one): underline, note, save, close and reopen; the original intact, the same /Encrypt and /P, the same note in the app and in a new PDFium document', async ({
+  page,
+  tmp,
+  browserName,
+}) => {
+  test.setTimeout(180_000);
+  const NOTE = 'Año ñandú, prueba';
+  /** Abre un fichero y, si la pide, escribe la contraseña de usuario. */
+  const open = async (file: string, user: string) => {
+    await openPdf(page, file);
+    if (user) {
+      const dialog = page.getByRole('dialog');
+      await dialog.getByLabel('Contraseña').fill(user);
+      await dialog.getByLabel('Contraseña').press('Enter');
+      await expect(dialog).toHaveCount(0);
+    }
+    await waitPainted(page, 1);
+  };
+  await page.goto('/?harness');
+  for (const { name, user } of ENCRYPTED) {
+    const original = new Uint8Array(readFileSync(join(FIXTURES, name)));
+    await open(fixtureCopy(tmp, name), user);
+    // Subrayar la línea, y la nota de ese subrayado: un clic lo selecciona y N abre su editor.
+    const line = await dragLine(page, 1, PROTECTED_LINE);
+    await page.keyboard.press('u');
+    await line.click();
+    await page.keyboard.press('n');
+    await expect(noteField(page)).toBeFocused();
+    await page.keyboard.type(NOTE);
+    await page.keyboard.press('Control+Enter');
+    await expect(noteEditor(page)).toHaveCount(0);
+    const saved = await saveByUser(page);
+
+    expect(startsWith(saved, original), `${name}: el original, intacto`).toBe(true);
+    expect(encryptionOf(saved), `${name}: el mismo /Encrypt y el mismo /P`).toEqual(encryptionOf(original));
+    expect(containsPlain(saved.subarray(original.length), 'ñandú'), `${name}: la nota, cifrada`).toBe(false);
+    expect(await engineNotes(page, saved, user), name).toContainEqual(['Underline', NOTE]);
+    keepForQpdf(browserName, name, saved, { password: user, note: NOTE });
+
+    // Cerrar y reabrir lo guardado: la misma nota, en su editor.
+    await page.keyboard.press('Alt+W');
+    const reopened = join(tmp, `guardado-${name}`);
+    writeFileSync(reopened, saved);
+    await open(reopened, user);
+    await textRun(page, 1, PROTECTED_LINE).click();
+    await page.keyboard.press('n');
+    await expect(noteField(page), name).toHaveValue(NOTE);
+    await page.keyboard.press('Escape');
+    await expect(noteEditor(page)).toHaveCount(0);
+    await page.keyboard.press('Alt+W');
+    await expect.poll(async () => await page.getByRole('tab').count()).toBe(0);
+  }
 });
 
 test('CA17: with two tabs with unsaved changes the Worker is killed: both reopen with their annotations and the indicator, and Save writes them; a file changed outside opens as it is and the app says the changes could not be applied', async ({

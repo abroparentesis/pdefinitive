@@ -1,6 +1,19 @@
 // Tipos de generate-fixtures.mjs para los tests en TypeScript (vitest y Playwright).
 /** Contraseña de usuario de fixtures/contrasena.pdf. */
 export const FIXTURE_PASSWORD: string;
+/** Los PDF cifrados de fixtures/ (CA14): esquema, V, R, método y contraseña de usuario ('' si solo
+ *  tienen la de propietario). */
+export const ENCRYPTED: readonly Readonly<{
+  name: string;
+  scheme: 'rc4-40' | 'rc4-128' | 'aes-128' | 'aes-256';
+  user: string;
+  V: number;
+  R: number;
+  bytes: number;
+  method: 'RC4' | 'AESV2' | 'AESV3';
+}>[];
+/** La línea de las dos páginas de los PDF cifrados. */
+export const PROTECTED_LINE: string;
 /** Primer elemento del /ID de cada fixture que lo lleva, en hexadecimal (minúsculas). */
 export const FIXED_IDS: Readonly<Record<string, string>>;
 /** Altura (puntos desde abajo) del destino /XYZ del marcador «2.1» de indice.pdf, en la página 7. */

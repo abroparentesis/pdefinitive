@@ -37,8 +37,9 @@ jobs:
 
   # La suite rápida va fuera del contenedor de Playwright: allí se corre con el usuario 1001, sin
   # permiso para instalar, y aquí hace falta qpdf (Apache-2.0), un lector más para lo que guarda la app
-  # (annex.test.ts). Solo es una herramienta de pruebas: no se distribuye. Con CI=true, que pone GitHub,
-  # su test no se salta nunca: si falta qpdf, falla.
+  # (annex.test.ts: texto.pdf, firmado.pdf y uno con flujos de objetos anotados, uno generado de 1.000
+  # páginas y los 8 cifrados de fixtures/). Solo es una herramienta de pruebas: no se distribuye. Con
+  # CI=true, que pone GitHub, su test no se salta nunca: si falta qpdf, falla.
   rapida:
     name: Suite rápida (Ubuntu)
     runs-on: ubuntu-24.04
@@ -99,6 +100,38 @@ jobs:
         with:
           name: pdefinitive-web
           path: dist
+      # Lo que guardó la app en cada navegador, para el trabajo qpdf. .arnes empieza por punto.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: guardados-qpdf
+          path: .arnes/qpdf
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 14
+
+  # qpdf --check sobre lo que guardó la app en Playwright (tools/qpdf-check.mjs): en cada navegador,
+  # texto.pdf anotado y guardado dos veces y los 8 cifrados con un subrayado y su nota, más firmado.pdf
+  # en Chromium. Sin errores ni avisos, con la nota descifrada tal cual y con el mismo cifrado que el
+  # original. Si falta qpdf o algún fichero, falla: no se salta.
+  qpdf:
+    name: qpdf sobre lo guardado (Ubuntu)
+    needs: web
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: qpdf
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qpdf
+          qpdf --version
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v7
+        with:
+          name: guardados-qpdf
+          path: guardados
+      - run: node tools/qpdf-check.mjs guardados --browsers chromium,firefox,webkit
 
   licenses:
     name: Licencias (ADR-005)

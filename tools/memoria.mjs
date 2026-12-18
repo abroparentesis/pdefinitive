@@ -83,7 +83,15 @@ for (const config of CONFIGS) {
   const s = Math.round((Date.now() - t0) / 1000);
   // La salida de measure-desktop es solo su resumen (o el error).
   console.log(readFileSync(join(ROOT, log), 'utf8').trimEnd().replace(/^/gm, '  '));
-  console.log(`  ${code === 0 ? 'OK' : timedOut ? 'PLAZO AGOTADO' : `FALLO (${code})`} en ${s} s`);
+  const verdict =
+    code === 0
+      ? 'OK'
+      : timedOut
+        ? 'PLAZO AGOTADO'
+        : code === 3
+          ? 'NO VÁLIDA (cambió la pantalla: hay que repetirla)'
+          : `FALLO (${code})`;
+  console.log(`  ${verdict} en ${s} s`);
   failed ||= code !== 0;
   const perf = existsSync(join(ROOT, json))
     ? JSON.parse(readFileSync(join(ROOT, json), 'utf8')).performance

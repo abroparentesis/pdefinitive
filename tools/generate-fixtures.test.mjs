@@ -5,7 +5,9 @@ import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { annotatedCopy, noteOf } from './annotated-copy.mjs';
 import {
   ANNOTATED,
+  ENCRYPTED,
   FIXED_IDS,
+  PROTECTED_LINE,
   INDEX_XYZ_TOP,
   KNOWN_LINE,
   TEXT_COUNTS,
@@ -44,6 +46,32 @@ describe('fixture generator', () => {
     const { 'varias-paginas.pdf': bytes } = await buildFixtures();
     expect(latin1(bytes)).not.toMatch(/\/ID\s*\[/);
   });
+
+  // CA14: cada esquema, leído por otro lector (pdf.js) con la contraseña de usuario y con la de
+  // propietario; sin ninguna, solo los que no tienen contraseña de usuario.
+  test.each(ENCRYPTED.map((e) => [e.name, e]))(
+    '%s: its scheme, and pdf.js reads it with the user and the owner password',
+    async (name, { V, R, method, user }) => {
+      const { [name]: bytes } = await buildFixtures();
+      const text = latin1(bytes);
+      expect(text).toMatch(new RegExp(`/V ${V}\\s+/R ${R}\\s`));
+      if (method !== 'RC4') expect(text).toContain(`/CFM /${method}`);
+      else expect(text).not.toContain('/CFM');
+      expect(text).not.toContain('protegido'); // el texto de la página, cifrado
+      const read = async (password) => {
+        const task = getDocument({ data: new Uint8Array(bytes), password, standardFontDataUrl: PDFJS_FONTS });
+        try {
+          const page = await (await task.promise).getPage(1);
+          return (await page.getTextContent()).items.map((i) => i.str).join(' ');
+        } finally {
+          await task.destroy();
+        }
+      };
+      for (const password of [user || undefined, 'pdefinitive-propietario'])
+        expect(await read(password)).toContain(PROTECTED_LINE);
+      if (user) await expect(read(undefined)).rejects.toMatchObject({ name: 'PasswordException' });
+    },
+  );
 
   test('contrasena.pdf is encrypted (AESV2, R4) and carries its fixed /ID', async () => {
     const { 'contrasena.pdf': bytes } = await buildFixtures();

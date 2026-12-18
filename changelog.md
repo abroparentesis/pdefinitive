@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-18 — H2, tramo 3: CA14 con todos los cifrados habituales, qpdf obligatorio en la CI y medidas de memoria que se anulan si cambia la pantalla
+
+**Hecho.**
+- CA14 (constitución §3): siete fixtures cifrados nuevos, generados con `node:crypto` y sin dependencias nuevas. Con `contrasena.pdf` cubren RC4 de 40 bits (R2), RC4 de 128 bits (R3), AES-128 (R4) y AES-256 (R6), cada uno con contraseña de usuario y solo con contraseña de propietario. Los cuatro se guardan bien; `annex.ts` no ha cambiado.
+- Una prueba recorre los ocho en la web y otra en el escritorio: subrayado, nota «Año ñandú, prueba», guardar, cerrar y reabrir.
+  - Se comprueba que el original queda intacto, que el `/Encrypt` y el `/P` no cambian y que la nota no va en claro.
+  - La nota se lee igual en la app y en un documento de PDFium nuevo.
+- CI: un trabajo nuevo, `qpdf`, pasa `qpdf --check` por lo que guardó la app en cada navegador. Exige la nota descifrada tal cual y el mismo cifrado que el original. Si falta qpdf o algún fichero, falla.
+- `measure-desktop`: guarda al empezar la escala, la resolución y si hay más de una pantalla. Si cambian durante la medida, aborta con «MEDIDA NO VÁLIDA» y el código 3. Las reglas y los límites no cambian.
+- `spare.ts` se queda como está. La subida en reposo se reprodujo sin cambios de pantalla: 4 de 6 medidas antes de la corrección y ninguna después.
+- `desktop-save-checks`: si una selección por arrastre falla, la repite hasta tres veces. Si una comprobación de los cifrados falla, deshace antes de cerrar, para no arrastrar a las siguientes.
+
+**Probado.**
+- `pnpm test:rapido`: 319 tests y 1 saltado (qpdf, en local). `cargo test --lib`: 31.
+- `guardar.spec.ts`, tres veces en Chromium y Firefox: 19 OK y 3 saltados cada vez. La prueba de los cifrados tarda unos 8 s por navegador.
+- Playwright entero: 144 OK y 10 saltados, en 181 s (antes, 162). Los de tiempo: 14 OK y 4 saltados, en 36 s.
+- Escritorio, guardar: 16 de 16 en las últimas cinco pasadas.
+- `measure-desktop`, con un cambio de escala emulado durante la medida: sale con el código 3 y el mensaje.
+
+**Abierto.**
+- `pnpm test` y `pnpm test:memoria` completos: los lanza el mantenedor. `pnpm test` está estimado en unos 435 s, con poco margen sobre 450.
+- En local no hay qpdf: `qpdf --check` y el descifrado con qpdf solo corren en la CI.
+- La selección por arrastre en el escritorio falló a veces sin causa aclarada (5 de 15 pasadas antes de los reintentos). Si vuelve a fallar con tres intentos, quedan una captura y el estado del foco.
+
 ## 2026-12-17 — H2, tramo 3: memoria en reposo, suite más corta y qpdf en la CI
 
 **Hecho.**

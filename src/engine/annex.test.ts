@@ -1,6 +1,5 @@
 // El anexo de lo guardado (spec 002, D-02): solo lo que cambió, en su propia línea y con su tabla. Con el
 // motor de verdad, y leído por pdf.js, por el verificador (tools/verify-signature.mjs) y por qpdf.
-import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -9,7 +8,15 @@ import { init } from '@embedpdf/pdfium';
 import { PDFDocument, PDFName } from 'pdf-lib';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { beforeAll, describe, expect, test, vi } from 'vitest';
-import { ANNOTATED, FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
+import { ANNOTATED, ENCRYPTED, FIXTURE_PASSWORD } from '../../tools/generate-fixtures.mjs';
+import {
+  containsPlain,
+  encryptionOf,
+  hasQpdf,
+  qpdfCheck,
+  qpdfEncryption,
+  qpdfNotes,
+} from '../../tools/qpdf-check.mjs';
 import { checkAnnexes, verifySignatures } from '../../tools/verify-signature.mjs';
 import { buildAnnex } from './annex';
 import { Core } from './core';
@@ -21,8 +28,22 @@ const PDFJS_FONTS = join(ROOT, 'node_modules', 'pdfjs-dist', 'standard_fonts') +
 const latin1 = (bytes: Uint8Array) => Buffer.from(bytes).toString('latin1');
 /** qpdf, en el PATH o en la variable QPDF: herramienta de pruebas, no es una dependencia del proyecto.
  *  Sin él, en local su test se salta; en la CI, que lo instala (ci.yml), falla. */
-const QPDF = process.env.QPDF ?? 'qpdf';
-const HAS_QPDF = spawnSync(QPDF, ['--version']).status === 0;
+const HAS_QPDF = hasQpdf();
+
+/** CA14: la nota de los PDF cifrados, con letras fuera de ASCII. */
+const NOTE = 'Año ñandú, prueba';
+/** Un subrayado con nota sobre la línea de las páginas de los PDF cifrados. */
+const underlined: SaveChange = {
+  kind: 'create',
+  page: 0,
+  annotation: {
+    subtype: 'Underline',
+    name: 'cifrada',
+    color: { r: 229, g: 72, b: 77 },
+    quads: [{ left: 72, bottom: 668, right: 470, top: 682 }],
+    contents: NOTE,
+  },
+};
 
 const BLUE = { r: 92, g: 172, b: 255 };
 const highlight = (name: string, page = 0, contents?: string): SaveChange => ({
@@ -134,18 +155,34 @@ describe('the annex of a save (spec 002, D-02)', () => {
     expect(warnings).toEqual([]);
   });
 
+  // Los guardados con el motor de la app, leídos por qpdf: texto.pdf y firmado.pdf anotados (con nota
+  // y nota suelta), los dos con la tabla en un flujo y objetos comprimidos, uno de 1.000 páginas, y
+  // cada PDF cifrado con un subrayado y su nota (CA14), que qpdf descifra.
   test.skipIf(!HAS_QPDF && !process.env.CI)(
-    'qpdf --check reads what is saved without errors or warnings',
+    'qpdf --check reads what is saved without errors or warnings; encrypted, it decrypts the note and keeps the same encryption',
+    { timeout: 120_000 },
     async () => {
       expect(HAS_QPDF, 'qpdf no está instalado: en la CI no se salta').toBe(true);
       const packed = await (await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false })).save();
+      const thousand = await PDFDocument.create({ updateMetadata: false });
+      const source = await PDFDocument.load(fixture('texto.pdf'), { updateMetadata: false });
+      for (const page of await thousand.copyPages(source, Array<number>(1000).fill(0)))
+        thousand.addPage(page);
       const dir = mkdtempSync(join(tmpdir(), 'pdefinitive-qpdf-'));
+      const file = join(dir, 'guardado.pdf');
+      const checked = (bytes: Uint8Array, password?: string) => {
+        writeFileSync(file, bytes);
+        const { status, output } = qpdfCheck(file, password);
+        expect(status, output).toBe(0); // 2, errores; 3, avisos
+      };
       try {
-        for (const original of [fixture('texto.pdf'), fixture('firmado.pdf'), packed]) {
-          const file = join(dir, 'guardado.pdf');
-          writeFileSync(file, save(save(original, [highlight('uno', 0, 'Con nota')]), [looseNote('dos')]));
-          const { status, stdout, stderr } = spawnSync(QPDF, ['--check', file], { encoding: 'utf8' });
-          expect(status, `${stdout}${stderr}`).toBe(0); // 2, errores; 3, avisos
+        for (const original of [fixture('texto.pdf'), fixture('firmado.pdf'), packed])
+          checked(save(save(original, [highlight('uno', 0, 'Con nota')]), [looseNote('dos')]));
+        checked(save(await thousand.save(), [highlight('mil', 999, 'Con nota')]));
+        for (const { name, user } of ENCRYPTED) {
+          checked(save(fixture(name), [underlined], user), user);
+          expect(qpdfNotes(file, user), name).toContainEqual(['Underline', NOTE]);
+          expect(qpdfEncryption(file, user), name).toBe(qpdfEncryption(join(ROOT, 'fixtures', name), user));
         }
       } finally {
         rmSync(dir, { recursive: true, force: true });
@@ -248,6 +285,32 @@ describe('the annex of a save (spec 002, D-02)', () => {
       expect(warnings).toEqual([]);
     }
   });
+
+  // CA14 con cada cifrado habitual: RC4 de 40 y 128 bits, AES-128 y AES-256, con contraseña de usuario
+  // y solo con la de propietario.
+  test.each(ENCRYPTED.map((e) => [`${e.name} (${e.method}, R${e.R})`, e]))(
+    'CA14, %s: saved with a note, the original intact, the same /Encrypt and /P, and the note read again by PDFium and pdf.js',
+    async (_, { name, user }) => {
+      const original = fixture(name);
+      const saved = save(original, [underlined], user);
+      expect(Buffer.from(saved.subarray(0, original.length)).equals(Buffer.from(original))).toBe(true);
+      expect(await annexKinds(saved, original)).toEqual(expect.arrayContaining(['Underline', 'Popup']));
+      expect(encryptionOf(saved)).toEqual(encryptionOf(original));
+      expect(containsPlain(saved.subarray(original.length), 'ñandú')).toBe(false);
+      // Un documento de PDFium nuevo: sin la contraseña de usuario no abre; con ella, lee la nota.
+      if (user) expect(() => core.open(saved)).toThrow(expect.objectContaining({ code: 'password' }));
+      const { id } = core.open(saved, user);
+      try {
+        const notes = core.annotations(id, 0).map((a) => [a.subtype, a.contents]);
+        expect(notes).toContainEqual(['Underline', NOTE]);
+      } finally {
+        core.close(id);
+      }
+      const { subtypes, warnings } = await readWithPdfjs(saved, 1, user || undefined);
+      expect(subtypes).toEqual(['Underline', 'Popup']);
+      expect(warnings).toEqual([]);
+    },
+  );
 
   test('contrasena.pdf, also with its /Encrypt inside the trailer: encrypted, readable with the password, only the changes', async () => {
     const plain = fixture('contrasena.pdf');

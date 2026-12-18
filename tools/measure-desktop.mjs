@@ -41,6 +41,10 @@
 //   petición de red (Network.requestWillBeSent de la página y del Worker): falla ante un origen no
 //   local. Comprueba también que WebView2 guarda sus datos en la carpeta del identifier de
 //   tauri.conf.json.
+// Pantalla: las fases de rendimiento y sin documento guardan al empezar la escala (devicePixelRatio),
+//   la resolución de la pantalla y si hay más de una. Si cambia algo mientras miden (se conecta o se
+//   desconecta un monitor, la ventana pasa a otra pantalla, cambia la escala de Windows), la medida no
+//   vale: aborta con «MEDIDA NO VÁLIDA» y el código de salida 3, y hay que repetirla.
 // Al final de cada fase mata el árbol de procesos y comprueba que no queda nada. La app guarda sus
 // recientes y ajustes en una carpeta temporal (`PDEFINITIVE_DATA_DIR`), no en la del usuario.
 import {
@@ -83,6 +87,16 @@ const phase = option('--phase', 'all');
 const pdf = resolve(option('--pdf', join(ROOT, 'corpus', 'derivado', 'pdf-cervantes-mil-paginas.pdf')));
 const output = resolve(ROOT, option('--output', `.arnes/h0-desktop-${mode}.json`));
 const MAX_PAGES_IN_DOM = 10;
+// Medida no válida porque cambió la pantalla: la ventana se repinta a otra escala y la memoria de la
+// GPU y del renderizador cambia por sí sola (el 2026-12-15, al desconectar la base con el monitor, el
+// reposo final de pc subió un 13 %). No es un fallo de la app: la medida se repite.
+const INVALID_EXIT_CODE = 3;
+class DisplayChanged extends Error {}
+// Solo para comprobar este aborto: con PDEFINITIVE_FAKE_DISPLAY_CHANGE=1, tras el segundo recorrido se
+// emula otra escala (CDP, Emulation.setDeviceMetricsOverride). Una medida así no vale nunca.
+const fakeDisplayChange = process.env.PDEFINITIVE_FAKE_DISPLAY_CHANGE === '1';
+// Los muestreos de memoria en marcha (setInterval), para pararlos también si la medida se aborta.
+const samplers = new Set();
 // RNF-03 (brief.md): Private Bytes de todo el árbol, medidos con la GPU integrada (test:memoria usa
 // --gpu low-power). Con una dedicada, Windows suma memoria de la tarjeta y la cifra no es comparable;
 // la memoria de vídeo dedicada y la diferencia se informan solo como diagnóstico (`memory`).
@@ -216,6 +230,42 @@ async function memoryDump(browser) {
 const dataDir = mkdtempSync(join(tmpdir(), 'pdefinitive-data-'));
 
 /** Arranca la app con `file` como argumento, como «Abrir con». */
+/** Empieza a vigilar la pantalla desde la página (cada segundo y al redimensionarse): escala,
+ *  resolución en px CSS y si hay más de una pantalla. Devuelve la de partida. */
+const watchDisplay = (page) =>
+  page.evaluate(() => {
+    const now = () => ({
+      dpr: devicePixelRatio,
+      screen: `${screen.width}x${screen.height}`,
+      extended: screen.isExtended ?? null,
+    });
+    const start = now();
+    const changes = [];
+    const check = () => {
+      const current = now();
+      if (JSON.stringify(current) !== JSON.stringify(changes.at(-1)?.display ?? start))
+        changes.push({ at_s: Math.round(performance.now() / 1000), display: current });
+    };
+    window.__display = { start, changes };
+    addEventListener('resize', check);
+    screen.addEventListener?.('change', check);
+    setInterval(check, 1000);
+    return start;
+  });
+
+/** Si la pantalla cambió desde que se empezó a vigilar, la medida no vale: lanza DisplayChanged. */
+async function checkDisplay(page, where) {
+  const { start, changes } = await page.evaluate(() => window.__display);
+  if (!changes.length) return;
+  const describe = (d) =>
+    `escala ${d.dpr}, pantalla de ${d.screen} px CSS` +
+    (d.extended === null ? '' : d.extended ? ', varias pantallas' : ', una sola pantalla');
+  throw new DisplayChanged(
+    `la pantalla cambió durante la medida (visto en: ${where}): ${describe(start)} → ` +
+      changes.map((c) => describe(c.display)).join(' → '),
+  );
+}
+
 async function launch(file) {
   return launchApp({ args: [file], dataDir, mode, exe, browserArgs });
 }
@@ -240,6 +290,9 @@ async function performancePhase() {
   try {
     await runPerformancePhase(app, result, placing, (b) => (browser = b));
   } finally {
+    // Si la medida se aborta (pantalla cambiada), el muestreo de memoria sigue en marcha.
+    for (const timer of samplers) clearInterval(timer);
+    samplers.clear();
     await browser?.close().catch(() => {});
     result.leftover_processes = await shutdown(app);
   }
@@ -268,6 +321,7 @@ async function runPerformancePhase(app, result, placing, keepBrowser) {
       };
     }),
   );
+  result.display = await watchDisplay(page);
   await sleep(1500);
   // Tamaño del lienzo de la página visible (con --window, ya redimensionada y repintada).
   result.canvas = await page.evaluate(() => {
@@ -350,6 +404,7 @@ async function runPerformancePhase(app, result, placing, keepBrowser) {
   };
   result.memory_open = sample();
   const sampler = setInterval(sample, 2000);
+  samplers.add(sampler);
 
   // Un recorrido hacia abajo (ida), hasta el final o hasta que se vea la página `pagesLimit`, o hacia
   // arriba (vuelta), hasta el principio, contando las páginas del DOM. Termina cuando lo visible está
@@ -497,6 +552,17 @@ async function runPerformancePhase(app, result, placing, keepBrowser) {
     await sleep(1500);
     result[`memory_after_pass${n}`] = sample();
     if (args.includes('--dump')) result[`dump_after_pass${n}`] = await memoryDump(browser);
+    if (fakeDisplayChange && n === 2) {
+      const cdp = await page.context().newCDPSession(page);
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: 0,
+        height: 0,
+        deviceScaleFactor: result.dpr + 0.25,
+        mobile: false,
+      });
+      await sleep(1500);
+    }
+    await checkDisplay(page, `recorrido ${n}`);
   };
   // Reposo: medidas a 20 s y a 60 s del último desplazamiento, sin tocar nada.
   const rest = async (name, atTwenty) => {
@@ -505,9 +571,11 @@ async function runPerformancePhase(app, result, placing, keepBrowser) {
     const waitUntil = (s) => sleep(Math.max(0, lastEnd + s * 1000 - Date.now()));
     await waitUntil(20);
     result[`memory_${name}_20s`] = sample();
+    await checkDisplay(page, `${name}, 20 s`);
     await atTwenty?.();
     await waitUntil(60);
     result[`memory_${name}_60s`] = sample();
+    await checkDisplay(page, `${name}, 60 s`);
     if (args.includes('--dump')) result[`dump_${name}_60s`] = await memoryDump(browser);
   };
   // CA5: el panel de miniaturas recorrido entero, de arriba abajo, contando las que hay en el DOM.
@@ -618,11 +686,14 @@ async function emptyPhase() {
       result,
       await page.evaluate(() => ({ dpr: devicePixelRatio, view: `${innerWidth}x${innerHeight}` })),
     );
+    result.display = await watchDisplay(page);
     result.memory_shown = memory(app.pid);
     await sleep(Math.max(0, start + 20_000 - Date.now()));
     result.memory_20s = memory(app.pid);
+    await checkDisplay(page, 'sin documento, 20 s');
     await sleep(Math.max(0, start + 60_000 - Date.now()));
     result.memory_60s = memory(app.pid);
+    await checkDisplay(page, 'sin documento, 60 s');
     if (args.includes('--dump')) result.dump_60s = await memoryDump(browser);
   } finally {
     await browser?.close().catch(() => {});
@@ -823,6 +894,9 @@ try {
     if (mode !== 'release') throw new Error('la fase de escritura solo corre sobre el build de release');
     result.write = await writePhase();
   }
+} catch (error) {
+  if (!(error instanceof DisplayChanged)) throw error;
+  result.invalid = error.message;
 } finally {
   rmSync(dataDir, { recursive: true, force: true });
   mkdirSync(dirname(output), { recursive: true });
@@ -924,4 +998,11 @@ const failures = [
 if (failures.length) {
   console.error(`FALLO: ${failures.join(', ')}`);
   process.exitCode = 1;
+}
+if (result.invalid) {
+  console.error(
+    `MEDIDA NO VÁLIDA: ${result.invalid}. Repítela sin conectar ni desconectar pantallas ni cambiar ` +
+      'la escala de Windows mientras mide.',
+  );
+  process.exitCode = INVALID_EXIT_CODE;
 }

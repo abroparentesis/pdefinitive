@@ -19,6 +19,10 @@
 //                                «Guardar como…» guarda en un fichero nuevo
 //   contrasena (CA14)            con contraseña: se guarda cifrado con la misma; si el cifrado no se
 //                                puede conservar (gancho de pruebas), no se escribe
+//   cifrados (CA14)              cada cifrado habitual (RC4 de 40 y 128 bits, AES-128 y AES-256, con
+//                                contraseña de usuario o solo de propietario): subrayado y nota, Ctrl+S,
+//                                cerrar y reabrir; el original intacto, el mismo /Encrypt y /P, la nota
+//                                igual en la app y en un documento nuevo del motor
 //   mil-paginas (CA10)           el PDF de 1.000 páginas (corpus/; sin él, se salta): anexo < 64 KB
 //   caida-con-cambios (CA17)     con dos pestañas con cambios cae el Worker: vuelven con sus cambios
 //   cerrar-con-cambios (CA15)    cerrar la ventana con dos pestañas con cambios: Cancelar la deja viva
@@ -51,7 +55,8 @@ import {
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { ROOT, appProcesses, connect, launch, processTree, sleep, waitForExit } from './cdp.mjs';
-import { FIXTURE_PASSWORD, KNOWN_LINE, TEXT_LINES } from './generate-fixtures.mjs';
+import { ENCRYPTED, FIXTURE_PASSWORD, KNOWN_LINE, PROTECTED_LINE, TEXT_LINES } from './generate-fixtures.mjs';
+import { containsPlain, encryptionOf } from './qpdf-check.mjs';
 import { checkAnnexes } from './verify-signature.mjs';
 import { killTree } from './with-timeout.mjs';
 
@@ -64,7 +69,6 @@ const output = resolve(ROOT, option('--output', '.arnes/h2-desktop-save.json'));
 const FIXTURES = join(ROOT, 'fixtures');
 const THOUSAND = join(ROOT, 'corpus', 'derivado', 'pdf-cervantes-mil-paginas.pdf');
 const LINE = (k) => TEXT_LINES[0][k][1];
-const PROTECTED_LINE = 'Documento protegido con contraseña para las pruebas de Pdefinitive.';
 const TEMP = /\.pdefinitive-[0-9a-f]{16}\.tmp$/;
 // Textos de la interfaz, en español o en inglés según el idioma del sistema.
 const TEXT = {
@@ -252,14 +256,38 @@ async function checks() {
     /** Selecciona arrastrando el ratón un trozo de la capa de texto y lo marca con `key`. */
     const mark = async (number, text, key) => {
       const run = page.locator(`[data-text-layer="${number}"] > span`).filter({ hasText: text });
-      await run.scrollIntoViewIfNeeded();
-      const box = await run.boundingBox();
-      await page.mouse.move(box.x + 1, box.y + box.height / 2);
-      await page.mouse.down();
-      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
-      await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
-      await page.mouse.up();
-      await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 5000 });
+      // El 2026-12-18, en 5 de 15 pasadas, una selección arrastrando falló sin causa aclarada: la capa
+      // de texto se rehízo durante el arrastre («Element is not attached») o no salió la pastilla. Se
+      // vuelve a arrastrar, hasta tres veces; si aun así falla, queda una captura y el estado de la
+      // selección y del foco junto al informe.
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await run.scrollIntoViewIfNeeded({ timeout: 5000 });
+          const box = await run.boundingBox();
+          await page.mouse.move(box.x + 1, box.y + box.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 5 });
+          await page.mouse.move(box.x + box.width - 1, box.y + box.height / 2, { steps: 5 });
+          await page.mouse.up();
+          await page.locator('.pill-bar[role="toolbar"]').first().waitFor({ timeout: 3000 });
+          break;
+        } catch (error) {
+          if (attempt < 3) continue;
+          const shot = output.replace(/\.json$/, `-seleccion-${Date.now()}.png`);
+          await page.screenshot({ path: shot }).catch(() => {});
+          const state = await page
+            .evaluate(() => ({
+              selection: String(document.getSelection()),
+              focus: document.activeElement?.className ?? null,
+              hasFocus: document.hasFocus(),
+              visibility: document.visibilityState,
+            }))
+            .catch(() => null);
+          throw new Error(`no se pudo seleccionar «${text}» (${JSON.stringify(state)}; ${shot})`, {
+            cause: error,
+          });
+        }
+      }
       await page.keyboard.press(key);
       await settled();
       assert(await dirty(), 'sin cambios tras marcar');
@@ -466,6 +494,82 @@ async function checks() {
       assert(await dirty(), 'se perdieron los cambios');
       const entry = failure('cifrado-no-conservable', 'CA14', e, before);
       return { saved: saved.length, without_password: withoutPassword, failure: entry };
+    });
+
+    await check('cifrados', 'CA14', async () => {
+      const NOTE = 'Año ñandú, prueba';
+      const line = () => page.locator('[data-text-layer="1"] > span').filter({ hasText: PROTECTED_LINE });
+      const noteField = () => page.getByRole('textbox', { name: /^(Texto de la nota|Note text)$/ });
+      /** Un clic en el subrayado lo selecciona, y N abre el editor de su nota. */
+      const editNote = async () => {
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await line().click();
+            await page.locator('[data-selected-annotation]').waitFor({ timeout: 3000 });
+            break;
+          } catch (error) {
+            if (attempt === 3)
+              throw new Error(`el clic no selecciona el subrayado: ${error.message}`, { cause: error });
+          }
+        }
+        await page.keyboard.press('n');
+        await noteField().waitFor({ timeout: 5000 });
+      };
+      const out = {};
+      for (const { name, user, method, R } of ENCRYPTED) {
+        const path = copy(join(FIXTURES, name), `c-${name}`);
+        const original = readFileSync(path);
+        await openFile(path, user);
+        try {
+          await mark(1, PROTECTED_LINE, 'u');
+          await editNote();
+        } catch (error) {
+          // Sin dejar cambios: la pregunta al cerrar cambiaría las comprobaciones siguientes (CA15).
+          await page.keyboard.press('Escape');
+          while ((await history())?.undo) {
+            await page.keyboard.press('Control+Z');
+            await settled();
+          }
+          await page.keyboard.press('Control+W'); // cerrar pestaña en el escritorio
+          throw new Error(`${name}: ${error.message}`, { cause: error });
+        }
+        await page.keyboard.type(NOTE);
+        await page.keyboard.press('Control+Enter');
+        await settled();
+        await saveNow();
+        const saved = readFileSync(path);
+        assert(startsWith(saved, original), `${name}: no empieza por el original`);
+        const [before, after] = [original, saved].map((b) => JSON.stringify(encryptionOf(b)));
+        assert(before === after, `${name}: otro /Encrypt: ${after}`);
+        assert(!containsPlain(saved.subarray(original.length), 'ñandú'), `${name}: la nota va en claro`);
+        const notes = await page.evaluate(
+          async ({ bytes, password }) => {
+            const { engine } = window.__harness;
+            const doc = await engine.open(new Uint8Array(bytes), password);
+            try {
+              return (await engine.annotations(doc.id, 0)).map((a) => [a.subtype, a.contents]);
+            } finally {
+              await engine.close(doc.id);
+            }
+          },
+          { bytes: Array.from(saved), password: user || undefined },
+        );
+        assert(
+          notes.some(([subtype, contents]) => subtype === 'Underline' && contents === NOTE),
+          `${name}: el motor lee ${JSON.stringify(notes)}`,
+        );
+        // Cerrar y reabrir: la misma nota en su editor.
+        await page.keyboard.press('Control+W'); // cerrar pestaña en el escritorio
+        await until(async () => (await activeName()) !== basename(path), 15_000, `${name}: no se cerró`);
+        await openFile(path, user);
+        await editNote();
+        const value = await noteField().inputValue();
+        assert(value === NOTE, `${name}: al reabrir, la nota es «${value}»`);
+        await page.keyboard.press('Escape');
+        await page.keyboard.press('Control+W'); // cerrar pestaña en el escritorio
+        out[name] = { method, R, annex: saved.length - original.length };
+      }
+      return out;
     });
 
     await check('mil-paginas', 'CA10', async () => {

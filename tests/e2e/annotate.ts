@@ -2,12 +2,22 @@
  * Ayudas de los tests de anotar (spec 002): la paleta, las pastillas, los píxeles de la pantalla y lo
  * guardado leído con pdf.js. Las usan anotar.spec.ts, notas.spec.ts y guardar.spec.ts.
  */
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import { KNOWN_LINE, TEXT_LINES } from '../../tools/generate-fixtures.mjs';
-import { FIXTURES, ROOT, dragAcross, expect, pdfPage, textRun, viewer, type HarnessWindow } from './base';
+import {
+  FIXTURES,
+  OUT_DIR,
+  ROOT,
+  dragAcross,
+  expect,
+  pdfPage,
+  textRun,
+  viewer,
+  type HarnessWindow,
+} from './base';
 
 export const TEXTO = join(FIXTURES, 'texto.pdf');
 export const ANOTADO = join(FIXTURES, 'anotado.pdf');
@@ -179,6 +189,42 @@ export async function saveByUser(page: Page, via: 'keys' | 'menu' = 'keys'): Pro
     .toBe(false);
   return new Uint8Array(readFileSync((await download.path())!));
 }
+
+/**
+ * Deja lo guardado por la app para la comprobación con qpdf de la CI (`tools/qpdf-check.mjs`, trabajo
+ * `qpdf` de ci.yml): `.arnes/qpdf/<navegador>/<fixture>`, con un `.json` al lado con el original, la
+ * contraseña y la nota que qpdf tiene que leer.
+ */
+export function keepForQpdf(
+  browser: string,
+  fixture: string,
+  bytes: Uint8Array,
+  { password = '', note = '' }: { password?: string; note?: string } = {},
+): void {
+  const dir = join(OUT_DIR, 'qpdf', browser);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, fixture), bytes);
+  writeFileSync(
+    join(dir, `${fixture}.json`),
+    JSON.stringify({ original: `fixtures/${fixture}`, password, note }, null, 2),
+  );
+}
+
+/** Las anotaciones de la página 1 de unos bytes con sus notas, leídas por el motor en un documento nuevo
+ *  (no el de la pestaña): [subtipo, `/Contents`]. */
+export const engineNotes = (page: Page, bytes: Uint8Array, password?: string) =>
+  page.evaluate(
+    async ({ bytes, password }) => {
+      const { engine } = (window as unknown as HarnessWindow).__harness;
+      const doc = await engine.open(new Uint8Array(bytes), password);
+      try {
+        return (await engine.annotations(doc.id, 0)).map((a) => [a.subtype, a.contents]);
+      } finally {
+        await engine.close(doc.id);
+      }
+    },
+    { bytes: Array.from(bytes), password: password || undefined },
+  );
 
 /** Las anotaciones visibles de cada página de unos bytes (sin `Popup` ni ocultas), leídas con pdf.js. */
 export async function annotationsIn(data: Uint8Array, pages: number[] = [1]): Promise<Saved[][]> {
