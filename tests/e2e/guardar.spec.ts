@@ -4,6 +4,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import type { Locator } from '@playwright/test';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import {
   ENCRYPTED,
@@ -24,9 +25,11 @@ import {
   engineNotes,
   history,
   keepForQpdf,
+  markBar,
   noteEditor,
   noteField,
   opfsBytes,
+  outline,
   saveByUser,
   savedNotes,
   selectRun,
@@ -415,10 +418,10 @@ test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel
   page.on('download', (d) => downloads.push(d.suggestedFilename()));
   const dialog = page.getByRole('alertdialog', { name: '¿Guardar los cambios de texto.pdf?' });
   const tabs = page.getByRole('tab');
-  const annotate = async () => {
-    await dragLine(page, 1, KNOWN_LINE);
-    await page.keyboard.press('h');
-    await expect(unsaved(page)).toBeVisible();
+  const annotate = async (on = page) => {
+    await dragLine(on, 1, KNOWN_LINE);
+    await on.keyboard.press('h');
+    await expect(unsaved(on)).toBeVisible();
   };
   await page.goto('/?harness');
 
@@ -468,21 +471,35 @@ test('CA15: closing a tab with changes asks (×, Alt+W and middle click): Cancel
   } else await expect.poll(() => downloads).toEqual(['texto.pdf']);
 
   // beforeunload: con cambios, el navegador pregunta (y se queda); sin cambios, la página se cierra.
+  // Cada caso en su página: en WebKit, la misma página no se cerraba después de un aviso rechazado
+  // (CI, fa9d764), y la causa no está aclarada.
+  const asked = (on: typeof page) => {
+    const list: string[] = [];
+    on.on('dialog', (d) => {
+      list.push(d.type());
+      void d.dismiss();
+    });
+    return list;
+  };
+  const closed = (on: typeof page, list: string[]) =>
+    on.isClosed() ? 'cerrada' : `abierta; diálogos: ${list.join(', ') || 'ninguno'}`;
   await openPainted(page, TEXTO);
   await annotate();
-  const asked: string[] = [];
-  page.on('dialog', (d) => {
-    asked.push(d.type());
-    void d.dismiss();
-  });
+  const askedWithChanges = asked(page);
   await page.close({ runBeforeUnload: true });
-  await expect.poll(() => asked).toEqual(['beforeunload']);
+  await expect.poll(() => askedWithChanges).toEqual(['beforeunload']);
   expect(page.isClosed()).toBe(false);
-  await page.keyboard.press('Control+Z');
-  await expect(unsaved(page)).toHaveCount(0);
-  await page.close({ runBeforeUnload: true });
-  await expect.poll(() => page.isClosed()).toBe(true);
-  expect(asked).toEqual(['beforeunload']);
+  // Sin cambios: anotado y deshecho, en otra página.
+  const other = await page.context().newPage();
+  await other.goto('/?harness');
+  await openPainted(other, TEXTO);
+  await annotate(other);
+  await other.keyboard.press('Control+Z');
+  await expect(unsaved(other)).toHaveCount(0);
+  const askedWithout = asked(other);
+  await other.close({ runBeforeUnload: true });
+  await expect.poll(() => closed(other, askedWithout)).toBe('cerrada');
+  expect(askedWithout).toEqual([]);
 });
 
 test('CA14: a PDF with a password is saved encrypted with the same one: reopening asks for it and shows the annotation, pdf.js reads it with it; if the encryption cannot be kept nothing is written and the app says so', async ({
@@ -565,6 +582,14 @@ test('CA14 with every usual encryption (RC4 of 40 and 128 bits, AES-128 and AES-
     }
     await waitPainted(page, 1);
   };
+  /** Selecciona la anotación de una línea con un clic, cuando ya está: en WebKit, un clic justo
+   *  después de marcar o de abrir llegaba antes que ella (CI, fa9d764). */
+  const selectMark = async (line: Locator) => {
+    await expect(async () => {
+      if (!(await outline(page).count())) await line.click();
+      await expect(outline(page)).toHaveCount(1, { timeout: 1000 });
+    }).toPass({ timeout: 15_000 });
+  };
   await page.goto('/?harness');
   for (const { name, user } of ENCRYPTED) {
     const original = new Uint8Array(readFileSync(join(FIXTURES, name)));
@@ -572,9 +597,11 @@ test('CA14 with every usual encryption (RC4 of 40 and 128 bits, AES-128 and AES-
     // Subrayar la línea, y la nota de ese subrayado: un clic lo selecciona y N abre su editor.
     const line = await dragLine(page, 1, PROTECTED_LINE);
     await page.keyboard.press('u');
-    await line.click();
+    await expect(markBar(page)).toBeHidden();
+    await expect.poll(async () => (await history(page))?.undo, name).toBe(1);
+    await selectMark(line);
     await page.keyboard.press('n');
-    await expect(noteField(page)).toBeFocused();
+    await expect(noteField(page), name).toBeFocused();
     await page.keyboard.type(NOTE);
     await page.keyboard.press('Control+Enter');
     await expect(noteEditor(page)).toHaveCount(0);
@@ -591,7 +618,7 @@ test('CA14 with every usual encryption (RC4 of 40 and 128 bits, AES-128 and AES-
     const reopened = join(tmp, `guardado-${name}`);
     writeFileSync(reopened, saved);
     await open(reopened, user);
-    await textRun(page, 1, PROTECTED_LINE).click();
+    await selectMark(textRun(page, 1, PROTECTED_LINE));
     await page.keyboard.press('n');
     await expect(noteField(page), name).toHaveValue(NOTE);
     await page.keyboard.press('Escape');

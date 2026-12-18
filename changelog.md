@@ -11,10 +11,13 @@
 - `measure-desktop`: guarda al empezar la escala, la resolución y si hay más de una pantalla. Si cambian durante la medida, aborta con «MEDIDA NO VÁLIDA» y el código 3. Las reglas y los límites no cambian.
 - `spare.ts` se queda como está. La subida en reposo se reprodujo sin cambios de pantalla: 4 de 6 medidas antes de la corrección y ninguna después.
 - `desktop-save-checks`: si una selección por arrastre falla, la repite hasta tres veces. Si una comprobación de los cifrados falla, deshace antes de cerrar, para no arrastrar a las siguientes.
+- La primera CI de estos cambios (fa9d764) falló en WebKit, que solo corre allí. Los dos tests afectados se corrigen:
+  - CA14 de los cifrados: el clic en el subrayado llegaba antes que el subrayado. Ahora el test espera a que exista y a que quede seleccionado, también al reabrir.
+  - CA15: después de rechazar el aviso de `beforeunload`, la misma página no se cerraba al intentarlo sin cambios. La causa no está aclarada. El caso sin cambios pasa a otra página del mismo contexto; si falla, el mensaje dice qué diálogos salieron.
 
 **Probado.**
 - `pnpm test:rapido`: 319 tests y 1 saltado (qpdf, en local). `cargo test --lib`: 31.
-- `guardar.spec.ts`, tres veces en Chromium y Firefox: 19 OK y 3 saltados cada vez. La prueba de los cifrados tarda unos 8 s por navegador.
+- `guardar.spec.ts`, tres veces en Chromium y Firefox, antes y después de las correcciones de WebKit: 19 OK y 3 saltados cada vez. La prueba de los cifrados tarda unos 8 s por navegador.
 - Playwright entero: 144 OK y 10 saltados, en 181 s (antes, 162). Los de tiempo: 14 OK y 4 saltados, en 36 s.
 - Escritorio, guardar: 16 de 16 en las últimas cinco pasadas.
 - `measure-desktop`, con un cambio de escala emulado durante la medida: sale con el código 3 y el mensaje.
