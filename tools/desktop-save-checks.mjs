@@ -256,10 +256,10 @@ async function checks() {
     /** Selecciona arrastrando el ratón un trozo de la capa de texto y lo marca con `key`. */
     const mark = async (number, text, key) => {
       const run = page.locator(`[data-text-layer="${number}"] > span`).filter({ hasText: text });
-      // El 2026-12-18, en 5 de 15 pasadas, una selección arrastrando falló sin causa aclarada: la capa
-      // de texto se rehízo durante el arrastre («Element is not attached») o no salió la pastilla. Se
-      // vuelve a arrastrar, hasta tres veces; si aun así falla, queda una captura y el estado de la
-      // selección y del foco junto al informe.
+      // El 2026-12-18 una selección arrastrando falló en varias pasadas, sin causa aclarada: la capa de
+      // texto se rehízo durante el arrastre («Element is not attached») o no salió la pastilla, dos
+      // veces incluso con tres intentos. Se vuelve a arrastrar, hasta tres veces; si aun así falla,
+      // queda una captura y el estado de la selección y del foco junto al informe.
       for (let attempt = 1; ; attempt++) {
         try {
           await run.scrollIntoViewIfNeeded({ timeout: 5000 });

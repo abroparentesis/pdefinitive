@@ -25,7 +25,10 @@
 **Abierto.**
 - `pnpm test` y `pnpm test:memoria` completos: los lanza el mantenedor. `pnpm test` está estimado en unos 435 s, con poco margen sobre 450.
 - En local no hay qpdf: `qpdf --check` y el descifrado con qpdf solo corren en la CI.
-- La selección por arrastre en el escritorio falló a veces sin causa aclarada (5 de 15 pasadas antes de los reintentos). Si vuelve a fallar con tres intentos, quedan una captura y el estado del foco.
+- Escritorio, guardar: de 14 pasadas, 6 tuvieron algún fallo, sin causa aclarada (la app no cambió en ninguna).
+  - Sin reintentos: 3 de 4. Con reintentos: 3 de 5, dos por la selección aun con tres intentos y uno en `bloqueado` («al soltarlo no se guardó»). Con la captura de diagnóstico: 0 de 5.
+  - En esas horas el PC tuvo a ratos menos de 2 GB libres, pero no está comprobado que sea la causa.
+  - Si vuelve a fallar la selección, quedan una captura y el estado del foco junto al informe.
 
 ## 2026-12-17 — H2, tramo 3: memoria en reposo, suite más corta y qpdf en la CI
 
